@@ -1,0 +1,14 @@
+# Binaries and test outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Local workspace overrides
+go.work
+go.work.sum
+.DS_Store

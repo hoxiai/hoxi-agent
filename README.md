@@ -1,0 +1,86 @@
+# hoxi-agent
+
+Reusable in-process Go Agent Engine extracted from [Hoxi](https://github.com/hoxiai/hoxi) for desktop, server control panels (such as **GoPanel**), CLI tools, and automation workers.
+
+Zero heavy third-party dependencies — only Go standard library plus `golang.org/x/sys` and `golang.org/x/text`.
+
+## Packages
+
+| Package | Purpose |
+| :--- | :--- |
+| `agent` | Multi-step agentic loop (`Engine.RunTurn`), 4 streaming protocol drivers (Anthropic Messages, OpenAI Chat, OpenAI Responses, Google Gemini), parallel read-only tool execution, steering, retry/loop/omission guards, context compaction & summarization, subtasks, MCP (stdio & Streamable HTTP), and modular tool registrars. |
+| `llm` | Provider-agnostic streaming contracts (`StreamClient`, `StreamTarget`, `StreamHTTPRequest`, `TokenUsage`), error classification (`ClassifyError`, `FaultKind`), retry/reset parsers, reasoning effort clamping, and agent spec/policy evaluators. |
+| `transport` | Lightweight `llm.StreamClient` implementation backed by explicit `net/http` transports with stall detection, HTTP/1.1 fallback, `Retry-After` parsing, and sanitized `StreamHTTPError`. |
+| `subproc` | Cross-platform subprocess creation (`Command`, `CommandContext`), Windows console hiding, process-group tying, and UTF-8/GBK output decoding. |
+| `hoxiconfig` | Optional JSONC `hoxi.json` project config loader, schema validation, and non-mutating overlay merge. |
+
+## Quickstart (GoPanel / Custom Server Host)
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/hoxiai/hoxi-agent/agent"
+	"github.com/hoxiai/hoxi-agent/llm"
+	"github.com/hoxiai/hoxi-agent/transport"
+)
+
+type DockerPSTool struct{}
+
+func (DockerPSTool) Name() string        { return "docker_ps" }
+func (DockerPSTool) Description() string { return "List running containers on this host." }
+func (DockerPSTool) IsReadOnly() bool    { return true }
+func (DockerPSTool) Parameters() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+func (DockerPSTool) Execute(ctx context.Context, tc agent.ToolContext, input json.RawMessage) (agent.ToolOutput, error) {
+	return agent.ToolOutput{Title: "docker ps", Output: "nginx:alpine (Up 2h)"}, nil
+}
+
+func main() {
+	stream := transport.NewClient(
+		transport.WithProvider(transport.ProviderConfig{
+			ID:       "ainode",
+			Protocol: llm.ProtocolOpenAI,
+			BaseURL:  "https://api.ainode.run/v1",
+			APIKey:   "sk-...",
+		}),
+	)
+
+	reg := agent.NewEmptyRegistry()
+	agent.RegisterReadOnlyFileTools(reg) // optional: read, glob, grep
+	reg.Register(DockerPSTool{})
+
+	eng := agent.NewCustomEngine(
+		stream,
+		reg,
+		agent.WithCustomSystemPrompt(),
+		agent.WithDisableProjectConfig(),
+	)
+
+	_ = eng.RunTurn(context.Background(), agent.TurnRequest{
+		SessionID:  "ops_1",
+		ProviderID: "ainode",
+		ModelID:    "claude-sonnet-4-6",
+		System:     "You are a Linux server operations assistant.",
+		UserPrompt: "Check running containers.",
+		PermissionHook: func(ctx context.Context, req agent.PermissionRequest) error {
+			// Enforce host approval / RBAC / audit logging here.
+			return nil
+		},
+		Sink: agent.EventSinkFunc(func(evt agent.EngineEvent) {
+			if evt.Kind == agent.EngineTextDelta {
+				fmt.Print(evt.Text)
+			}
+		}),
+	})
+}
+```
+
+## Full Coding Preset (Hoxi Compatibility)
+
+Hoxi Desktop uses `agent.NewDefaultEngine(stream)` (pre-wired with the full tool registry, `hoxi.json` project config overlay, rules loading, and host-tool hooks) alongside `agent.SetDiagnosticRecorder(...)`, `agent.SetEngineAuthPathFunc(...)`, and `llm.SetGlobalHomeDirFunc(...)`.
