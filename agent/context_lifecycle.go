@@ -52,12 +52,41 @@ func applyConfigContextTargetOptions(target llm.StreamTarget, cfgDoc map[string]
 	return target
 }
 
+// observeCacheWarmth updates warm-cache state and tracks a one-step probe after
+// a cold step (CacheRead=0, CacheWrite=0) on large prefixes. Implicit-caching
+// providers (Gemini, OpenAI, DeepSeek) always return CacheRead=0 on a cold
+// Step 1 while populating their KV cache; deferring in-place pruning for one
+// probe step lets Step 2 hit the freshly warmed prefix, while a second
+// consecutive zero-cache step confirms the endpoint is uncached and enables
+// normal pruning from Step 3 onward.
+func (t *contextTokenTracker) observeCacheWarmth(u TokenUsage, promptTokens int) {
+	if t == nil {
+		return
+	}
+	if u.CacheRead > 0 || u.CacheWrite > 0 {
+		t.prefixCacheWarm = true
+		t.awaitingCacheWarmProbe = false
+		t.confirmedColdRelay = false
+		return
+	}
+	t.prefixCacheWarm = false
+	if t.awaitingCacheWarmProbe {
+		t.awaitingCacheWarmProbe = false
+		t.confirmedColdRelay = true
+		return
+	}
+	if !t.confirmedColdRelay && promptTokens >= minCacheDropBaselineTokens {
+		t.awaitingCacheWarmProbe = true
+	}
+}
+
 // shouldDeferPruneForWarmCache preserves strict append-only history prefixes on
 // warm prompt caches (or sessions where prior history mutation collapsed the
-// upstream cache). Instead of mutating older tool outputs at triggerTokens and
-// repeatedly busting implicit KV caches (such as Gemini/Antigravity), the turn
-// stays append-only until hardCapTokens triggers a single cache-reusing
-// in-place compaction.
+// upstream cache, or a single cold-start probe step while waiting to confirm
+// implicit KV-cache warmup). Instead of mutating older tool outputs at
+// triggerTokens and repeatedly busting implicit KV caches (such as
+// Gemini/Antigravity), the turn stays append-only until hardCapTokens triggers
+// a single cache-reusing in-place compaction.
 func (e *Engine) shouldDeferPruneForWarmCache(
 	msgs []Message,
 	fullSystem string,
@@ -74,10 +103,11 @@ func (e *Engine) shouldDeferPruneForWarmCache(
 		proactiveCompactionFailures >= maxProactiveCompactionFailures {
 		return false
 	}
+	withinHardCap := tracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs) <= thresholds.hardCapTokens
 	if !tracker.IsPrefixCacheWarm() && !tracker.avoidInPlacePrune {
-		return false
+		return tracker.awaitingCacheWarmProbe && withinHardCap
 	}
-	if tracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs) <= thresholds.hardCapTokens {
+	if withinHardCap {
 		return true
 	}
 	return shouldProactivelyCompactWithBudget(

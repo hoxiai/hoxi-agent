@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
@@ -167,6 +168,31 @@ func (c *hostToolCatalog) configureModelTools(target llm.StreamTarget, history [
 
 func (c *hostToolCatalog) configureMCP(worktreeDir string, cfgDoc map[string]any, mcpCfg MCPConfigSource, history []Message) {
 	c.omitMCP = !hasConfiguredMCPServers(worktreeDir, cfgDoc, mcpCfg) && !historyUsesMCPTools(history)
+}
+
+// preserveWarmTools keeps history-gated tools (apply_patch, MCP) in toolSpecs
+// across turns while the prior turn's KV cache is still warm, even if mid-turn
+// compaction summarized away the older tool_use blocks that previously kept
+// them exposed. Once the warm cache expires, the catalog transitions cleanly.
+func (c *hostToolCatalog) preserveWarmTools(snap turnContextSnapshot, now time.Time, cfgDoc map[string]any) {
+	if !snap.prefixCacheWarm || snap.lastObservedAt.IsZero() || now.Before(snap.lastObservedAt) || now.Sub(snap.lastObservedAt) > crossTurnCacheWarmTTL {
+		return
+	}
+	if snap.exposedApplyPatch && configuredEditToolSurface(cfgDoc) == "" {
+		c.omitApplyPatch = false
+	}
+	if snap.exposedMCP {
+		c.omitMCP = false
+	}
+}
+
+func toolSpecsContain(specs []ToolSpec, name string) bool {
+	for _, s := range specs {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *hostToolCatalog) configureAppScope(callerSystem string) {

@@ -210,20 +210,25 @@ type turnContextSnapshot struct {
 	lastUsage         TokenUsage
 	lastObservedAt    time.Time
 	lastFingerprint   prefixFingerprint
-	prefixCacheWarm   bool
-	avoidInPlacePrune bool
+	prefixCacheWarm    bool
+	avoidInPlacePrune  bool
+	confirmedColdRelay bool
+	exposedApplyPatch  bool
+	exposedMCP         bool
 }
 
 type contextTokenTracker struct {
-	anchored          bool
-	anchorPrompt      int
-	anchorMsgCount    int
-	anchorSystem      string
-	anchorToolCount   int
-	scale             float64
-	prefixCacheWarm   bool
-	avoidInPlacePrune bool
-	prunedInTurn      bool
+	anchored               bool
+	anchorPrompt           int
+	anchorMsgCount         int
+	anchorSystem           string
+	anchorToolCount        int
+	scale                  float64
+	prefixCacheWarm        bool
+	avoidInPlacePrune      bool
+	awaitingCacheWarmProbe bool
+	confirmedColdRelay     bool
+	prunedInTurn           bool
 	prePrunePrompt    int
 	lastPrunePlan     pruneReplayPlan
 	lastUsage         TokenUsage
@@ -284,6 +289,7 @@ func (t *contextTokenTracker) SeedFromPriorTurn(
 	if snap.avoidInPlacePrune {
 		t.avoidInPlacePrune = true
 	}
+	t.confirmedColdRelay = t.confirmedColdRelay || snap.confirmedColdRelay
 	prev := snap.lastFingerprint
 	if !prev.valid {
 		return
@@ -385,8 +391,9 @@ func (t *contextTokenTracker) Snapshot() (turnContextSnapshot, bool) {
 		lastUsage:         t.lastUsage,
 		lastObservedAt:    t.observedAt,
 		lastFingerprint:   t.lastFingerprint,
-		prefixCacheWarm:   t.prefixCacheWarm,
-		avoidInPlacePrune: t.avoidInPlacePrune,
+		prefixCacheWarm:    t.prefixCacheWarm,
+		avoidInPlacePrune:  t.avoidInPlacePrune,
+		confirmedColdRelay: t.confirmedColdRelay,
 	}, true
 }
 
@@ -409,7 +416,7 @@ func (t *contextTokenTracker) InvalidateAnchor(clearCacheWarm bool) {
 	t.anchorPrompt = 0
 	t.anchorMsgCount = 0
 	if clearCacheWarm {
-		t.prefixCacheWarm = false
+		t.prefixCacheWarm, t.awaitingCacheWarmProbe = false, false
 		t.lastPrunePlan = pruneReplayPlan{}
 	}
 }
@@ -439,7 +446,7 @@ func (t *contextTokenTracker) RebaseAfterPrune(preMsgs, postMsgs []Message, full
 	}
 	t.prunedInTurn = true
 	t.prePrunePrompt = max(t.prePrunePrompt, t.EstimateTotalTokens(preMsgs, fullSystem, toolSpecs))
-	t.prefixCacheWarm = false
+	t.prefixCacheWarm, t.awaitingCacheWarmProbe = false, false
 	if !t.anchored {
 		return
 	}
@@ -473,7 +480,7 @@ func (t *contextTokenTracker) ObserveStep(sentMsgs []Message, fullSystem string,
 		return
 	}
 	t.lastUsage = u
-	t.prefixCacheWarm = u.CacheRead > 0 || u.CacheWrite > 0
+	t.observeCacheWarmth(u, promptTokens)
 	t.anchored = true
 	t.anchorPrompt = promptTokens
 	t.anchorMsgCount = len(sentMsgs)

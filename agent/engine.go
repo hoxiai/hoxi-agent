@@ -282,10 +282,22 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		rulesTracker = NewSubdirRuleTracker(rulesLoad.LoadedFiles, DefaultSubdirRuleBudgetBytes)
 		rulesTracker.SeedFromHistory(req.WorktreeDir, req.History)
 	}
+	effectiveCacheKey := strings.TrimSpace(req.CacheKey)
+	if effectiveCacheKey == "" {
+		effectiveCacheKey = strings.TrimSpace(req.SessionID)
+	}
+	var priorSnap turnContextSnapshot
+	var hasPriorSnap bool
+	if req.SubtaskDepth == 0 && effectiveCacheKey != "" {
+		priorSnap, hasPriorSnap = e.loadTurnContextSnapshot(makeTurnContextCacheKey(effectiveCacheKey, target))
+	}
 	catalog := newHostToolCatalog(cfgDoc)
 	catalog.configureMCP(req.WorktreeDir, cfgDoc, req.MCPConfig, req.History)
 	catalog.configureAppScope(callerSystem)
 	catalog.configureModelTools(target, req.History, cfgDoc)
+	if hasPriorSnap {
+		catalog.preserveWarmTools(priorSnap, e.now(), cfgDoc)
+	}
 	catalog.omitGoal = !req.GoalActive
 	catalog.omitSkill = !strings.Contains(callerSystem, "<available_skills>") && !strings.Contains(callerSystem, nativeOnDemandSkillsCue)
 	catalog.configureTaskPolicy(origMode, agentMap, cfgDoc)
@@ -316,18 +328,16 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	if req.OnFinalMessages != nil {
 		defer func() { req.OnFinalMessages(msgs) }()
 	}
-	effectiveCacheKey := strings.TrimSpace(req.CacheKey)
-	if effectiveCacheKey == "" {
-		effectiveCacheKey = strings.TrimSpace(req.SessionID)
-	}
 	if req.SubtaskDepth == 0 && effectiveCacheKey != "" {
-		if snap, ok := e.loadTurnContextSnapshot(makeTurnContextCacheKey(effectiveCacheKey, target)); ok {
+		if hasPriorSnap {
 			initialFullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
-			msgs = tokenTracker.SeedFromPriorTurnWithPrune(snap, e.now(), effectiveCacheKey, initialFullSystem, req.WorktreeDir, toolSpecs, contextThresholds, msgs)
+			msgs = tokenTracker.SeedFromPriorTurnWithPrune(priorSnap, e.now(), effectiveCacheKey, initialFullSystem, req.WorktreeDir, toolSpecs, contextThresholds, msgs)
 		}
 		defer func() {
 			if snap, ok := tokenTracker.Snapshot(); ok {
 				snap.sessionID = strings.TrimSpace(req.SessionID)
+				snap.exposedApplyPatch = toolSpecsContain(toolSpecs, "apply_patch")
+				snap.exposedMCP = toolSpecsContain(toolSpecs, "mcp_call_tool")
 				e.saveTurnContextSnapshot(makeTurnContextCacheKey(effectiveCacheKey, target), snap)
 			}
 		}()

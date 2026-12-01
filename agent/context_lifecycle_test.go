@@ -137,7 +137,7 @@ func TestColdCacheStillPrunesAtTriggerTokens(t *testing.T) {
 		)
 	}
 
-	var step2Pruned bool
+	var step2Pruned, step3Pruned bool
 	client := &inPlaceCompactionClient{
 		target: llm.StreamTarget{
 			BaseURL:      "https://cold-relay.example/v1",
@@ -161,14 +161,22 @@ func TestColdCacheStillPrunesAtTriggerTokens(t *testing.T) {
 			rawStr := allContent.String()
 			switch call {
 			case 1:
-				// Cold relay reports CacheRead=0 and 18,400 prompt tokens (> trigger 18,000).
+				// Cold Step 1 reports CacheRead=0 and 18,400 prompt tokens (> trigger 18,000).
 				return strings.Join([]string{
 					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"glob","arguments":"{\"pattern\":\"*.go\"}"}}]}}]}`,
 					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18400,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}}`,
 					`data: [DONE]`,
 				}, "\n") + "\n", nil
 			case 2:
+				// Step 2 probes once without mutating prefix; a second CacheRead=0 confirms the relay is uncached.
 				step2Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"glob","arguments":"{\"pattern\":\"*.md\"}"}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18600,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 3:
+				step3Pruned = strings.Contains(rawStr, "[tool output pruned:")
 				return strings.Join([]string{
 					`data: {"choices":[{"delta":{"content":"Done on cold relay."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":15}}`,
 					`data: [DONE]`,
@@ -191,8 +199,196 @@ func TestColdCacheStillPrunesAtTriggerTokens(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if !step2Pruned {
-		t.Fatal("expected cold uncached relay (CacheRead=0) to prune old tool outputs at triggerTokens")
+	if step2Pruned {
+		t.Fatal("expected Step 2 to defer pruning for one implicit-cache warmup probe step")
+	}
+	if !step3Pruned {
+		t.Fatal("expected confirmed cold uncached relay (2 consecutive CacheRead=0 steps) to prune old tool outputs at triggerTokens")
+	}
+}
+
+func TestColdStartDefersPruneForOneProbeStepToHitImplicitCache(t *testing.T) {
+	ws := t.TempDir()
+	largeToolOut := strings.Repeat("func implicitCacheWarmupLine() int { return 11 }\n", 80)
+	var history []Message
+	history = append(history, Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Audit"}}})
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("imp_%d", i)
+		history = append(history,
+			Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: id, Name: "read", Input: json.RawMessage(`{"filePath":"imp.go"}`)}}},
+			Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: id, Text: largeToolOut}}},
+		)
+	}
+
+	var step2Pruned, step3Pruned bool
+	client := &inPlaceCompactionClient{
+		target: llm.StreamTarget{
+			BaseURL:      "https://api.ainode.example/v1",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 24_000, // trigger=18,000, hardCap=19,200
+			OutputLimit:  4096,
+		},
+		reply: func(call int, body map[string]any) (string, error) {
+			var allContent strings.Builder
+			if msgs, ok := body["messages"].([]any); ok {
+				for _, m := range msgs {
+					if mm, ok := m.(map[string]any); ok {
+						if c, ok := mm["content"].(string); ok {
+							allContent.WriteString(c)
+							allContent.WriteByte('\n')
+						}
+					}
+				}
+			}
+			rawStr := allContent.String()
+			switch call {
+			case 1:
+				// Resumed after idle/restart: Step 1 populates implicit cache but reports CacheRead=0.
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i1","function":{"name":"glob","arguments":"{\"pattern\":\"*.go\"}"}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18400,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 2:
+				// Step 2 MUST stay append-only so it hits the cache Step 1 just warmed!
+				step2Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i2","function":{"name":"glob","arguments":"{\"pattern\":\"*.md\"}"}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18600,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":18200}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 3:
+				step3Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"Warm cache preserved."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18900,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":18500}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			default:
+				return "", fmt.Errorf("unexpected call %d", call)
+			}
+		},
+	}
+
+	eng := NewDefaultEngine(client)
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_implicit_probe",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gemini-4-neon-xhigh",
+		History:     history,
+		UserPrompt:  "Continue",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if step2Pruned || step3Pruned {
+		t.Fatalf("expected implicit-caching probe to keep Step 2 and Step 3 unpruned (step2Pruned=%v step3Pruned=%v)", step2Pruned, step3Pruned)
+	}
+}
+
+func TestWarmCachePreservesApplyPatchToolSchemaAfterCompactionUntilTTLExpires(t *testing.T) {
+	ws := t.TempDir()
+	now := time.Date(2026, 12, 1, 19, 57, 0, 0, time.UTC)
+
+	hasApplyPatchTool := func(body map[string]any) bool {
+		tools, _ := body["tools"].([]any)
+		for _, raw := range tools {
+			tm, _ := raw.(map[string]any)
+			fn, _ := tm["function"].(map[string]any)
+			if name, _ := fn["name"].(string); name == "apply_patch" {
+				return true
+			}
+		}
+		return false
+	}
+
+	var turnTools []bool
+	client := &inPlaceCompactionClient{
+		target: llm.StreamTarget{
+			BaseURL:      "https://api.ainode.example/v1",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 200_000,
+			OutputLimit:  8192,
+		},
+		reply: func(call int, body map[string]any) (string, error) {
+			turnTools = append(turnTools, hasApplyPatchTool(body))
+			return strings.Join([]string{
+				`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":38000}}}`,
+				`data: [DONE]`,
+			}, "\n") + "\n", nil
+		},
+	}
+
+	eng := NewDefaultEngine(client)
+	eng.nowFn = func() time.Time { return now }
+
+	// Turn 1: Legacy history still contains apply_patch -> apply_patch is exposed and warms cache.
+	legacyHistory := []Message{
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Fix bug"}}},
+		{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: "p1", Name: "apply_patch", Input: json.RawMessage(`{"patch":"..."}`)}}},
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: "p1", Text: "ok"}}},
+	}
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_warm_tools",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gemini-4-neon-xhigh",
+		History:     legacyHistory,
+		UserPrompt:  "Continue",
+	}); err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+
+	// Turn 2 (+30s, within warm TTL): History was compacted so apply_patch no longer appears in History.
+	// Must still keep apply_patch in toolSpecs so toolsHash stays identical and avoids tools_changed!
+	now = now.Add(30 * time.Second)
+	compactedHistory := []Message{
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "<context_checkpoint>\nCompacted summary\n</context_checkpoint>\nContinue working from this compacted session checkpoint."}}},
+		{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "ok"}}},
+	}
+	var turn2Drops []*llm.PromptCacheDrop
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_warm_tools",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gemini-4-neon-xhigh",
+		History:     compactedHistory,
+		UserPrompt:  "Next check",
+		Sink: EventSinkFunc(func(evt EngineEvent) {
+			if evt.Kind == EngineTurnUsage && evt.Usage != nil && evt.Usage.CacheDrop != nil {
+				turn2Drops = append(turn2Drops, evt.Usage.CacheDrop)
+			}
+		}),
+	}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+
+	// Turn 3 (+10m, past warm TTL): Warm cache expired -> cleanly drops apply_patch.
+	now = now.Add(10 * time.Minute)
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_warm_tools",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gemini-4-neon-xhigh",
+		History:     compactedHistory,
+		UserPrompt:  "Later check",
+	}); err != nil {
+		t.Fatalf("Turn 3 failed: %v", err)
+	}
+
+	if len(turnTools) != 3 {
+		t.Fatalf("expected 3 turns recorded, got %d", len(turnTools))
+	}
+	if !turnTools[0] || !turnTools[1] || turnTools[2] {
+		t.Fatalf("expected apply_patch exposure [true, true, false] across warm->expired turns, got %v", turnTools)
+	}
+	if len(turn2Drops) != 0 {
+		t.Fatalf("expected zero cache drops on Turn 2, got %+v", turn2Drops[0])
 	}
 }
 
