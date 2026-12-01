@@ -538,7 +538,7 @@ func TestEditToolsStructuredDiffMetadata(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "drop.txt"), []byte("bye\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "multi.go"), []byte("package p\nvar A = 1\nvar B = 2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "multi.go"), []byte("package p\nvar A = 1\nvar Unchanged = true\nvar B = 2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

@@ -508,13 +508,14 @@ func buildPatchFileMetaEntry(worktreeDir string, m stagedFileMutation) map[strin
 	if m.op.kind != patchOpDelete {
 		afterStr = string(m.newContent)
 	}
-	adds, dels := countPatchMutationLines(m, beforeStr, afterStr)
 	entry := map[string]any{
 		"filePath":     primaryAbs,
 		"relativePath": rel,
 		"type":         string(m.op.kind),
-		"additions":    adds,
-		"deletions":    dels,
+	}
+	if adds, dels, ok := countPatchMutationLines(m, beforeStr, afterStr); ok {
+		entry["additions"] = adds
+		entry["deletions"] = dels
 	}
 	if m.absTarget != m.absSource {
 		entry["filePath"] = m.absSource
@@ -528,14 +529,14 @@ func buildPatchFileMetaEntry(worktreeDir string, m stagedFileMutation) map[strin
 	return entry
 }
 
-func countPatchMutationLines(m stagedFileMutation, beforeStr, afterStr string) (int, int) {
+func countPatchMutationLines(m stagedFileMutation, beforeStr, afterStr string) (int, int, bool) {
 	if m.op.kind == patchOpUpdate && m.op.unified != nil {
 		var added, removed int
 		for _, h := range m.op.unified {
 			added += len(h.after) - h.context
 			removed += len(h.before) - h.context
 		}
-		return added, removed
+		return added, removed, true
 	}
 	if m.op.kind == patchOpUpdate && len(m.op.hunks) > 0 {
 		adds, dels := 0, 0
@@ -549,7 +550,7 @@ func countPatchMutationLines(m stagedFileMutation, beforeStr, afterStr string) (
 				}
 			}
 		}
-		return adds, dels
+		return adds, dels, true
 	}
 	return countTextDiffLines(beforeStr, afterStr)
 }

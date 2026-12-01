@@ -526,12 +526,13 @@ func workspaceRelativeSlash(worktreeDir, targetAbs string) string {
 
 func buildSingleFileDiffMeta(worktreeDir, targetAbs, before, after string) map[string]any {
 	rel := workspaceRelativeSlash(worktreeDir, targetAbs)
-	adds, dels := countTextDiffLines(before, after)
 	fd := map[string]any{
-		"file":      rel,
-		"filePath":  targetAbs,
-		"additions": adds,
-		"deletions": dels,
+		"file":     rel,
+		"filePath": targetAbs,
+	}
+	if adds, dels, ok := countTextDiffLines(before, after); ok {
+		fd["additions"] = adds
+		fd["deletions"] = dels
 	}
 	if len(before)+len(after) <= maxInlineDiffMetadataBytes {
 		fd["before"] = before
@@ -541,32 +542,4 @@ func buildSingleFileDiffMeta(worktreeDir, targetAbs, before, after string) map[s
 		"filepath": targetAbs,
 		"filediff": fd,
 	}
-}
-
-func countTextDiffLines(before, after string) (int, int) {
-	if before == after {
-		return 0, 0
-	}
-	splitLines := func(s string) []string {
-		if s == "" {
-			return nil
-		}
-		norm := strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-		if norm == "" {
-			return []string{""}
-		}
-		return strings.Split(norm, "\n")
-	}
-	bLines := splitLines(before)
-	aLines := splitLines(after)
-	prefix := 0
-	for prefix < len(bLines) && prefix < len(aLines) && bLines[prefix] == aLines[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < len(bLines)-prefix && suffix < len(aLines)-prefix &&
-		bLines[len(bLines)-1-suffix] == aLines[len(aLines)-1-suffix] {
-		suffix++
-	}
-	return max(0, len(aLines)-prefix-suffix), max(0, len(bLines)-prefix-suffix)
 }
