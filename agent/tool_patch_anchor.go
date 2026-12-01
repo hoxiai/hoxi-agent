@@ -9,14 +9,20 @@ import (
 var unifiedEnvelopeHeaderRe = regexp.MustCompile(`^-\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:\s+(.*))?$`)
 
 func parseEnvelopeHunkHeader(rawLine string) (anchor string, hasAnchor bool, isHeader bool) {
-	if rawLine == "@@" {
+	trimmed := strings.TrimRight(rawLine, " \t\r")
+	if trimmed == "@@" {
 		return "", false, true
 	}
-	if !strings.HasPrefix(rawLine, "@@ ") {
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, "@@ "):
+		rest = trimmed[3:]
+	case strings.HasPrefix(trimmed, "@@-"):
+		rest = trimmed[2:]
+	default:
 		return "", false, false
 	}
-	rest := rawLine[3:]
-	if m := unifiedEnvelopeHeaderRe.FindStringSubmatch(rest); m != nil {
+	if m := unifiedEnvelopeHeaderRe.FindStringSubmatch(strings.TrimLeft(rest, " \t")); m != nil {
 		ctx := strings.TrimRight(m[1], "\r\n")
 		if strings.TrimSpace(ctx) == "" {
 			return "", false, true
@@ -90,6 +96,25 @@ func findAnchorPositions(lines []string, anchor string, start int, preferImmedia
 		var hits []int
 		for i := start; i < len(lines); i++ {
 			if normalize(lines[i]) == target {
+				if preferImmediate && i == start {
+					return []int{i}
+				}
+				hits = append(hits, i)
+			}
+		}
+		if len(hits) > 0 {
+			return hits
+		}
+	}
+	// Conservative prefix fallback for truncated function/type signature anchors
+	// (e.g. "@@ export async function connectProviderWithKey(") while keeping
+	// short or nonexistent anchors strictly rejected.
+	const minPrefixAnchorLen = 12
+	trimmedTarget := strings.TrimSpace(anchor)
+	if len(trimmedTarget) >= minPrefixAnchorLen {
+		var hits []int
+		for i := start; i < len(lines); i++ {
+			if strings.HasPrefix(strings.TrimSpace(lines[i]), trimmedTarget) {
 				if preferImmediate && i == start {
 					return []int{i}
 				}

@@ -32,7 +32,7 @@ func (t *readTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"filePath": map[string]any{"type": "string", "description": "File or directory path"},
 			"offset":   map[string]any{"type": "integer", "description": "1-based starting line or directory entry"},
-			"limit":    map[string]any{"type": "integer", "description": "Maximum lines or entries; text defaults to 480 lines"},
+			"limit":    map[string]any{"type": "integer", "description": "Maximum lines or entries; text defaults to 220 lines"},
 		},
 		"required": []string{"filePath"},
 	}
@@ -158,7 +158,7 @@ func (t *readTool) Execute(_ context.Context, tc ToolContext, input json.RawMess
 	start := max(1, args.Offset)
 	limit := args.Limit
 	if limit <= 0 {
-		limit = 480
+		limit = defaultReadLineLimit
 	}
 	if start > len(allLines) {
 		tc.FileRevisions.RecordPartialRead(realTarget, raw)
@@ -191,6 +191,9 @@ func (t *readTool) Execute(_ context.Context, tc ToolContext, input json.RawMess
 			fmt.Fprintf(&b, "\n(showing lines %d-%d of %d; %d bytes truncated at line boundary — pass offset=%d to continue, or inspect a symbol with hoxi_code_index)", start, actualEnd, len(allLines), remainingBytes, actualEnd+1)
 		} else {
 			fmt.Fprintf(&b, "\n(showing lines %d-%d of %d; pass offset=%d to continue, or inspect a symbol with hoxi_code_index)", start, actualEnd, len(allLines), actualEnd+1)
+		}
+		if outline := extractRemainingFileOutline(p, allLines, actualEnd); outline != "" && b.Len()+len(outline) <= maxToolOutputBytes-128 {
+			b.WriteString(outline)
 		}
 	}
 	body := b.String()

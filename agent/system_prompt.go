@@ -14,14 +14,21 @@ const (
 	hoxiComputerSafetyRule      = "- In hoxi_computer, inspect state or a screenshot before acting, operate only on the user-authorized app, never run shell commands via desktop control, never interact with Hoxi or OS security settings, never type into password fields, and never bypass a denied, paused, or revoked tool with scripts or other tools."
 )
 
+const (
+	applyPatchEditGuidance = "- Always read relevant lines before editing; prefer write/edit/apply_patch over bash heredocs or python file-write scripts (batch independent edits across files into a single apply_patch call when practical) so changes stay tracked by file revisions and automatic compiler diagnostics."
+	multiEditToolGuidance  = "- Always read relevant lines before editing; prefer edit (single targeted change), multiedit (multiple atomic edits in one file), or write (new files) over bash heredocs or python file-write scripts so changes stay tracked by file revisions and automatic compiler diagnostics."
+	applyPatchDiagGuidance = "- Whenever edit/write/apply_patch returns compiler or linter Diagnostics, resolve all introduced errors before finishing."
+	multiEditDiagGuidance  = "- Whenever edit/multiedit/write returns compiler or linter Diagnostics, resolve all introduced errors before finishing."
+)
+
 const nativeCodingGuidanceCore = `<native_agent_guidelines>
 - Batch independent read-only tool calls (hoxi_code_index, read, glob, grep, todoread, websearch, webfetch) together in a single response so they execute concurrently.
 - Prefer direct tools in the main turn for simple or localized tasks: do NOT call task (explore/scout/general) for straightforward questions, reading 1–3 known files, single symbol/grep lookups, or small targeted edits—subagents cold-start without the parent's loaded context. Reserve task for broad multi-area exploration that would bloat the main context, genuinely independent parallel research streams (consolidating related checks into fewer cohesive subagents), or cohesive multi-step delegations. Write-capable task(subagent_type='general') calls run serially and serialize any calls queued after them in the same turn, so place your own read-only inspections before any 'general' task and avoid splitting work into many small serial 'general' subagents.
 - Prefer hoxi_code_index (action='map' for a PageRank-ordered architectural map of hub files and key symbols, action='context' for symbol source + callees + callers + blast radius + tests in 1 call, or search/inspect/callers/callees/impact/refresh) before scanning broadly with grep; when using grep for broad discovery, prefer mode='files_with_matches' or 'count' first.
 - Track genuinely multi-step tasks (3+ distinct steps) with todowrite so progress stays visible (skip todowrite for simple 1–2 step requests or quick questions; batch the final todowrite update with your last tool step instead of spending an extra standalone round-trip solely to mark todos done), and use question when key requirements or choices are genuinely ambiguous.
-- Always read relevant lines before editing; prefer write/edit/apply_patch over bash heredocs or python file-write scripts (batch independent edits across files into a single apply_patch call when practical) so changes stay tracked by file revisions and automatic compiler diagnostics.
+%s
 - Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot edits, builds, and tests in the foreground.
-- Whenever edit/write/apply_patch returns compiler or linter Diagnostics, resolve all introduced errors before finishing.%s
+%s%s
 </native_agent_guidelines>
 
 <hoxi_tool_safety>
@@ -31,9 +38,9 @@ const nativeCodingGuidanceCore = `<native_agent_guidelines>
 const writeSubtaskGuidanceCore = `<native_agent_guidelines>
 - Batch independent read-only tool calls (hoxi_code_index, read, glob, grep, websearch, webfetch) together in a single response so they execute concurrently.
 - Prefer hoxi_code_index (action='map' for hub files and symbols, action='context' for symbol source + callees + callers + blast radius + tests in 1 call, or search/inspect/callers/callees/impact/refresh) before scanning broadly with grep; when using grep for broad discovery, prefer mode='files_with_matches' or 'count' first.
-- Always read relevant lines before editing; prefer write/edit/apply_patch over bash heredocs or python file-write scripts (batch independent edits across files into a single apply_patch call when practical) so changes stay tracked by file revisions and automatic compiler diagnostics.
+%s
 - Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot edits, builds, and tests in the foreground.
-- Whenever edit/write/apply_patch returns compiler or linter Diagnostics, resolve all introduced errors before finishing.%s
+%s%s
 </native_agent_guidelines>
 
 <hoxi_tool_safety>
@@ -86,6 +93,10 @@ func buildNativeGuidanceBlock(effectiveMode string, subtaskDepth int, cfgDoc map
 }
 
 func buildNativeGuidanceBlockForSession(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, packagedApp bool) string {
+	return buildNativeGuidanceBlockForTarget(effectiveMode, subtaskDepth, cfgDoc, packagedApp, true)
+}
+
+func buildNativeGuidanceBlockForTarget(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, packagedApp, preferApplyPatch bool) string {
 	planMode := strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")
 	if subtaskDepth > 0 && planMode {
 		return readOnlySubtaskGuidance
@@ -98,13 +109,21 @@ func buildNativeGuidanceBlockForSession(effectiveMode string, subtaskDepth int, 
 	} else {
 		hostHint = onDemandHostToolGuidanceBullet
 	}
+	if packagedApp && subtaskDepth == 0 {
+		return strings.Replace(strings.Replace(nativePackagedAppGuidanceCore, "%s", hostHint, 1), "%s", safety, 1)
+	}
+	editGuide, diagGuide := multiEditToolGuidance, multiEditDiagGuidance
+	if preferApplyPatch {
+		editGuide, diagGuide = applyPatchEditGuidance, applyPatchDiagGuidance
+	}
 	core := nativeCodingGuidanceCore
 	if subtaskDepth > 0 {
 		core = writeSubtaskGuidanceCore
-	} else if packagedApp {
-		core = nativePackagedAppGuidanceCore
 	}
-	return strings.Replace(strings.Replace(core, "%s", hostHint, 1), "%s", safety, 1)
+	out := strings.Replace(core, "%s", editGuide, 1)
+	out = strings.Replace(out, "%s", diagGuide, 1)
+	out = strings.Replace(out, "%s", hostHint, 1)
+	return strings.Replace(out, "%s", safety, 1)
 }
 
 func buildSystemPrompt(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int) string {
@@ -113,6 +132,10 @@ func buildSystemPrompt(worktreeDir, callerSystem, driverPatch, effectiveMode str
 }
 
 func buildSystemPromptWithRules(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any) (string, RulesLoadResult) {
+	return buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode, subtaskDepth, cfgDoc, true)
+}
+
+func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) (string, RulesLoadResult) {
 	var b strings.Builder
 	if strings.TrimSpace(callerSystem) != "" {
 		b.WriteString(strings.TrimSpace(callerSystem))
@@ -122,7 +145,7 @@ func buildSystemPromptWithRules(worktreeDir, callerSystem, driverPatch, effectiv
 		b.WriteString(strings.TrimSpace(driverPatch))
 		b.WriteString("\n\n")
 	}
-	b.WriteString(buildNativeGuidanceBlockForSession(effectiveMode, subtaskDepth, cfgDoc, isPackagedAppSession(callerSystem)))
+	b.WriteString(buildNativeGuidanceBlockForTarget(effectiveMode, subtaskDepth, cfgDoc, isPackagedAppSession(callerSystem), preferApplyPatch))
 	b.WriteString("\n\n")
 	if !strings.Contains(callerSystem, "<environment>") {
 		if envBlock := buildEnvironmentPrompt(worktreeDir); envBlock != "" {

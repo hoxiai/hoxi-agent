@@ -275,7 +275,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	}
 
 	maxSteps, autoScaledSteps := resolveEffectiveMaxSteps(req.MaxSteps, effectiveMode, req.SubtaskDepth, cfgDoc)
-	systemPrompt, rulesLoad := e.assembleSystemPrompt(req, callerSystem, drv.SystemPromptPatch(), effectiveMode, cfgDoc)
+	systemPrompt, rulesLoad := e.assembleSystemPrompt(req, callerSystem, drv.SystemPromptPatch(), effectiveMode, cfgDoc, target)
 	systemSuffix := strings.TrimSpace(req.SystemSuffix)
 	var rulesTracker *SubdirRuleTracker
 	if !e.customSystemPrompt && !req.RawSystemPrompt {
@@ -285,6 +285,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	catalog := newHostToolCatalog(cfgDoc)
 	catalog.configureMCP(req.WorktreeDir, cfgDoc, req.MCPConfig, req.History)
 	catalog.configureAppScope(callerSystem)
+	catalog.configureModelTools(target, req.History, cfgDoc)
 	catalog.omitGoal = !req.GoalActive
 	catalog.omitSkill = !strings.Contains(callerSystem, "<available_skills>") && !strings.Contains(callerSystem, nativeOnDemandSkillsCue)
 	catalog.configureTaskPolicy(origMode, agentMap, cfgDoc)
@@ -293,6 +294,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		systemPrompt = appendSystemPromptSuffix(systemPrompt, orchestratorProtocolGuidance)
 	}
 	toolSpecs := catalog.specs(e.registry, effectiveMode, req.SubtaskDepth)
+	target = applyConfigContextTargetOptions(target, cfgDoc)
 	compactLimit := effectiveCompactContextLimit(target.ContextLimit, toolSpecs)
 	contextThresholds := resolveTurnContextThresholds(target)
 	tokenTracker := newContextTokenTracker()
@@ -362,6 +364,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		})
 	}
 	overflowCompactions := 0
+	proactiveCompactions := 0
 	proactiveCompactionFailures := 0
 	truncationRecoveries := 0
 	chantingRecoveries := 0
@@ -397,56 +400,36 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			maxOut = 8192
 		}
 		fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
-		prePruneMsgs := msgs
-		wasCacheWarm := tokenTracker.IsPrefixCacheWarm()
-		prePruneTokens := tokenTracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs)
-		var prunedChanged bool
-		msgs, prunedChanged = e.applyCompactWithBudget(msgs, fullSystem, req.WorktreeDir, toolSpecs, compactLimit, contextThresholds, tokenTracker)
-		if prunedChanged {
-			tokenTracker.RebaseAfterPrune(prePruneMsgs, msgs, fullSystem, toolSpecs)
-		}
-		if overflowCompactions < maxReactiveOverflowCompactions && proactiveCompactionFailures < maxProactiveCompactionFailures &&
-			shouldProactivelyCompactWithBudget(msgs, fullSystem, toolSpecs, contextThresholds, tokenTracker, target.ContextLimit, historyLen, step) {
-			inPlaceMsgs := msgs
-			inPlaceCacheWarm := tokenTracker.IsPrefixCacheWarm()
-			inPlaceTokens := tokenTracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs)
-			// If an emergency tight-prune just mutated the prefix but failed to keep
-			// context under hardCap, prefer the unmodified warm prefix for in-place
-			// compaction so the summary call still hits the upstream prompt cache.
-			if prunedChanged && wasCacheWarm && prePruneTokens+minInPlaceCompactionHeadroom < target.ContextLimit {
-				inPlaceMsgs = prePruneMsgs
-				inPlaceCacheWarm = true
-				inPlaceTokens = prePruneTokens
-			}
-			inPlace := &inPlaceCompactionContext{
-				Driver:         drv,
-				Target:         target,
-				SessionID:      req.SessionID,
-				CacheKey:       req.CacheKey,
-				System:         systemPrompt,
-				SystemSuffix:   systemSuffix,
-				Tools:          toolSpecs,
-				Messages:       inPlaceMsgs,
-				MaxTokens:      maxOut,
-				Effort:         effectiveEffort,
-				FastMode:       effectiveFast,
-				CacheWarm:      inPlaceCacheWarm,
-				MeasuredTokens: inPlaceTokens,
-			}
-			if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, inPlace, emit, req.WorktreeDir); ok {
-				overflowCompactions++
-				historyLen = 0
-				tokenTracker.InvalidateAnchor(true)
-				loopGuard.ResetOnCompaction()
-				if autoScaledSteps {
-					maxSteps += compactionRecoveryStepBonus(step)
-				}
-				cpInfo.report(step, req.SubtaskDepth, true, emit)
-				msgs = compacted
-			} else if ctx.Err() == nil {
-				proactiveCompactionFailures++
-			}
-		}
+		budgetState := e.manageStepContextBudget(ctx, stepContextBudgetInput{
+			drv:             drv,
+			target:          target,
+			req:             req,
+			systemPrompt:    systemPrompt,
+			systemSuffix:    systemSuffix,
+			fullSystem:      fullSystem,
+			toolSpecs:       toolSpecs,
+			maxOut:          maxOut,
+			compactLimit:    compactLimit,
+			thresholds:      contextThresholds,
+			tokenTracker:    tokenTracker,
+			loopGuard:       loopGuard,
+			step:            step,
+			autoScaledSteps: autoScaledSteps,
+			effectiveEffort: effectiveEffort,
+			effectiveFast:   effectiveFast,
+			emit:            emit,
+		}, stepContextState{
+			msgs:                        msgs,
+			historyLen:                  historyLen,
+			proactiveCompactions:        proactiveCompactions,
+			proactiveCompactionFailures: proactiveCompactionFailures,
+			maxSteps:                    maxSteps,
+		})
+		msgs = budgetState.msgs
+		historyLen = budgetState.historyLen
+		proactiveCompactions = budgetState.proactiveCompactions
+		proactiveCompactionFailures = budgetState.proactiveCompactionFailures
+		maxSteps = budgetState.maxSteps
 
 		buildStepReq := func() (llm.StreamHTTPRequest, error) {
 			return drv.BuildRequest(ModelRequest{
@@ -540,7 +523,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 					if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, nil, emit, req.WorktreeDir); ok {
 						overflowCompactions++
 						historyLen = 0
-						tokenTracker.InvalidateAnchor(true)
+						tokenTracker.ResetAfterCompaction()
 						loopGuard.ResetOnCompaction()
 						if autoScaledSteps {
 							maxSteps += compactionRecoveryStepBonus(step)
@@ -617,7 +600,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, nil, emit, req.WorktreeDir); ok {
 					overflowCompactions++
 					historyLen = 0
-					tokenTracker.InvalidateAnchor(true)
+					tokenTracker.ResetAfterCompaction()
 					loopGuard.ResetOnCompaction()
 					if autoScaledSteps {
 						maxSteps += compactionRecoveryStepBonus(step)
@@ -758,7 +741,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			if spec, ok := agentMap["plan"]; ok && strings.TrimSpace(spec.Prompt) != "" {
 				callerSystem = strings.TrimSpace(strings.Replace(callerSystem, strings.TrimSpace(spec.Prompt), "", 1))
 			}
-			systemPrompt, _ = buildSystemPromptWithRules(req.WorktreeDir, callerSystem, drv.SystemPromptPatch(), effectiveMode, req.SubtaskDepth, cfgDoc)
+			systemPrompt, _ = buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, drv.SystemPromptPatch(), effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
 			catalog.configureTaskPolicy(origMode, agentMap, cfgDoc)
 			if isOrchestratorActive(req) {
 				catalog.configureOrchestrator(true, effectiveMode)

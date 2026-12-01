@@ -75,6 +75,8 @@ type hostToolCatalog struct {
 	omitTask                 bool
 	omitDirectExecution      bool
 	omitGoal, omitSkill      bool
+	exposeMultiEdit          bool
+	omitApplyPatch           bool
 }
 
 func newHostToolCatalog(cfg map[string]any) hostToolCatalog {
@@ -114,6 +116,9 @@ func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolS
 		if (spec.Name == "goal_report" && c.omitGoal) || (spec.Name == "skill" && c.omitSkill) {
 			continue
 		}
+		if c.omitApplyPatch && spec.Name == "apply_patch" {
+			continue
+		}
 		out = append(out, spec)
 		if spec.Name == "load_host_tool" {
 			out = append(out, ToolSpec{Name: "call_host_tool", Description: "Invoke a host tool using the args documented by load_host_tool.", Parameters: map[string]any{
@@ -121,7 +126,43 @@ func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolS
 			}})
 		}
 	}
+	if c.exposeMultiEdit && !strings.EqualFold(strings.TrimSpace(mode), "plan") && !c.omitDirectExecution {
+		if t, ok := reg.Get("multiedit"); ok {
+			hasMultiEdit := false
+			for _, spec := range out {
+				if spec.Name == "multiedit" {
+					hasMultiEdit = true
+					break
+				}
+			}
+			if !hasMultiEdit {
+				meSpec := ToolSpec{
+					Name:        t.Name(),
+					Description: t.Description(),
+					Parameters:  t.Parameters(),
+				}
+				insertAt := len(out)
+				for i, spec := range out {
+					if spec.Name > "multiedit" {
+						insertAt = i
+						break
+					}
+				}
+				out = slices.Insert(out, insertAt, meSpec)
+			}
+		}
+	}
 	return out
+}
+
+func (c *hostToolCatalog) configureModelTools(target llm.StreamTarget, history []Message, cfgDoc map[string]any) {
+	if prefersApplyPatchModel(target, cfgDoc) {
+		c.exposeMultiEdit = false
+		c.omitApplyPatch = false
+		return
+	}
+	c.exposeMultiEdit = true
+	c.omitApplyPatch = !historyUsesToolName(history, "apply_patch")
 }
 
 func (c *hostToolCatalog) configureMCP(worktreeDir string, cfgDoc map[string]any, mcpCfg MCPConfigSource, history []Message) {

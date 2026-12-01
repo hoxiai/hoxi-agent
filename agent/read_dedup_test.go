@@ -93,7 +93,7 @@ func TestFullWriteAfterReadingEveryByteLimitedPage(t *testing.T) {
 		}
 		return registry.Execute(context.Background(), tc, ToolCall{Name: tool, Input: input}, nil)
 	}
-	first, err := run("read", map[string]any{"filePath": "module.ts"})
+	first, err := run("read", map[string]any{"filePath": "module.ts", "limit": math.MaxInt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,8 +106,21 @@ func TestFullWriteAfterReadingEveryByteLimitedPage(t *testing.T) {
 	if _, err := run("write", write); err == nil {
 		t.Fatal("overwrite allowed after only one page")
 	}
-	second, err := run("read", map[string]any{"filePath": "module.ts", "offset": next, "limit": math.MaxInt})
-	if err != nil || !strings.Contains(second.Output, "700: export const value699") {
+	var last ToolOutput
+	for page := 0; page < 5; page++ {
+		last, err = run("read", map[string]any{"filePath": "module.ts", "offset": next, "limit": math.MaxInt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, nextHint, more := strings.Cut(last.Output, "pass offset=")
+		if !more {
+			break
+		}
+		if _, err := fmt.Sscanf(nextHint, "%d", &next); err != nil || next <= 1 {
+			t.Fatalf("invalid next page hint %q: %v", nextHint, err)
+		}
+	}
+	if !strings.Contains(last.Output, "700: export const value699") {
 		t.Fatal("missing final lines", err)
 	}
 	if _, err := run("write", write); err != nil {

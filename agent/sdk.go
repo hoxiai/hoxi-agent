@@ -221,9 +221,9 @@ func (e *Engine) prepareTurnConfigAndAgents(req *TurnRequest) (map[string]any, m
 	return cfgDoc, agentMap, nil
 }
 
-func (e *Engine) assembleSystemPrompt(req TurnRequest, callerSystem, driverPatch, effectiveMode string, cfgDoc map[string]any) (string, RulesLoadResult) {
+func (e *Engine) assembleSystemPrompt(req TurnRequest, callerSystem, driverPatch, effectiveMode string, cfgDoc map[string]any, target llm.StreamTarget) (string, RulesLoadResult) {
 	if e.customSystemPrompt || req.RawSystemPrompt {
 		return buildCustomSystemPrompt(req.WorktreeDir, callerSystem, driverPatch, e.includeEnvironment), RulesLoadResult{}
 	}
-	return buildSystemPromptWithRules(req.WorktreeDir, callerSystem, driverPatch, effectiveMode, req.SubtaskDepth, cfgDoc)
+	return buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, driverPatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
 }

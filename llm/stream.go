@@ -133,6 +133,10 @@ type StreamTarget struct {
 	PromptCacheRetention       string
 	OpenAICompatCacheControl   bool
 	DisableGeminiExplicitCache bool
+	// NoLongContextCliff opts a flat-pricing provider/model out of the 200K
+	// long-context pricing-cliff compaction cap so 1M-window models preserve
+	// warm prompt caches across larger turns.
+	NoLongContextCliff bool
 }
 
 // StreamHTTPRequest carries a protocol-formatted JSON payload to OpenStream.

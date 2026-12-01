@@ -23,33 +23,36 @@ func TestScopedToolsAndDefaultReadWindow(t *testing.T) {
 	}
 	reg := newToolRegistry()
 	out, err := reg.Execute(context.Background(), ToolContext{WorktreeDir: dir}, ToolCall{Name: "read", Input: json.RawMessage(`{"filePath":"file.go"}`)}, nil)
-	if err != nil || !strings.Contains(out.Output, "offset=481") || strings.Contains(out.Output, "481: line") {
+	if err != nil || !strings.Contains(out.Output, "offset=221") || strings.Contains(out.Output, "221: line") {
 		t.Fatalf("default page: %v, %d bytes", err, len(out.Output))
 	}
-	for _, active := range []bool{false, true} {
-		for _, skills := range []bool{false, true} {
-			var system string
-			if skills {
-				system = "<available_skills><skill><name>test</name></skill></available_skills>"
-			}
-			stream := &fakeStreamClient{target: llm.StreamTarget{ProviderID: "p", ModelID: "m", Protocol: llm.ProtocolOpenAI, HasEndpoint: true}, openFn: func(_ context.Context, req llm.StreamHTTPRequest) (string, error) {
-				var wire struct {
-					Tools []struct{ Function struct{ Name string } }
+	for _, modelID := range []string{"gpt-5.4", "gemini-4-neon"} {
+		wantApplyPatch := modelID == "gpt-5.4"
+		for _, active := range []bool{false, true} {
+			for _, skills := range []bool{false, true} {
+				var system string
+				if skills {
+					system = "<available_skills><skill><name>test</name></skill></available_skills>"
 				}
-				if err := json.Unmarshal(req.Body, &wire); err != nil {
+				stream := &fakeStreamClient{target: llm.StreamTarget{ProviderID: "p", ModelID: modelID, Protocol: llm.ProtocolOpenAI, HasEndpoint: true}, openFn: func(_ context.Context, req llm.StreamHTTPRequest) (string, error) {
+					var wire struct {
+						Tools []struct{ Function struct{ Name string } }
+					}
+					if err := json.Unmarshal(req.Body, &wire); err != nil {
+						t.Fatal(err)
+					}
+					names := map[string]bool{}
+					for _, tool := range wire.Tools {
+						names[tool.Function.Name] = true
+					}
+					if names["goal_report"] != active || names["skill"] != skills || !names["edit"] || names["apply_patch"] != wantApplyPatch || names["multiedit"] == wantApplyPatch {
+						t.Fatalf("model=%s active=%v skills=%v names=%v", modelID, active, skills, names)
+					}
+					return "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", nil
+				}}
+				if err := NewDefaultEngine(stream).RunTurn(context.Background(), TurnRequest{SessionID: "s", WorktreeDir: dir, GoalActive: active, System: system, UserPrompt: "go"}); err != nil {
 					t.Fatal(err)
 				}
-				names := map[string]bool{}
-				for _, tool := range wire.Tools {
-					names[tool.Function.Name] = true
-				}
-				if names["goal_report"] != active || names["skill"] != skills || names["multiedit"] || !names["edit"] || !names["apply_patch"] {
-					t.Fatal(names)
-				}
-				return "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", nil
-			}}
-			if err := NewDefaultEngine(stream).RunTurn(context.Background(), TurnRequest{SessionID: "s", WorktreeDir: dir, GoalActive: active, System: system, UserPrompt: "go"}); err != nil {
-				t.Fatal(err)
 			}
 		}
 	}

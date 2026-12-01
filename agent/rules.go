@@ -18,6 +18,12 @@ const (
 	// Sized well above Hoxi's own AGENTS.md (>12 KB) and typical monorepo rule sets.
 	DefaultProjectRulesBudgetBytes = 96 * 1024
 
+	// DefaultAncestorRulesBudgetBytes bounds ancestor-directory rule documents
+	// (such as a parent monorepo AGENTS.md) when the active workspace already
+	// defines its own project-root instruction file, avoiding repeating massive
+	// cross-repo operational handbooks on every step.
+	DefaultAncestorRulesBudgetBytes = 6 * 1024
+
 	// DefaultSubdirRuleBudgetBytes bounds newly discovered subdirectory rule files
 	// attached to file tool outputs during a turn.
 	DefaultSubdirRuleBudgetBytes = 32 * 1024
@@ -146,6 +152,20 @@ func resolveRulesBudgetBytes(cfgDoc map[string]any) int {
 	return DefaultProjectRulesBudgetBytes
 }
 
+func resolveAncestorRulesBudgetBytes(cfgDoc map[string]any) int {
+	if cfgDoc != nil {
+		if v := positiveIntField(cfgDoc["ancestor_rules_max_bytes"]); v > 0 {
+			return v
+		}
+		if exp, ok := cfgDoc["experimental"].(map[string]any); ok {
+			if v := positiveIntField(exp["ancestor_rules_max_bytes"]); v > 0 {
+				return v
+			}
+		}
+	}
+	return DefaultAncestorRulesBudgetBytes
+}
+
 func positiveIntField(raw any) int {
 	switch v := raw.(type) {
 	case int:
@@ -192,7 +212,7 @@ func loadProjectRules(worktreeDir string, cfgDoc map[string]any) RulesLoadResult
 	return loadProjectRulesWithBudget(worktreeDir, cfgDoc, resolveRulesBudgetBytes(cfgDoc))
 }
 
-const readOnlyRulesBudget = 24 * 1024
+const readOnlyRulesBudget = 8 * 1024
 
 func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budget int) RulesLoadResult {
 	res := RulesLoadResult{BudgetBytes: budget}
@@ -330,6 +350,17 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 		keeper[docs[idx].text] = idx
 	}
 
+	hasProjectRules := false
+	for idx, d := range docs {
+		if !duplicate[idx] && d.cand.scope == "project" {
+			hasProjectRules = true
+			break
+		}
+	}
+	ancestorBudget := resolveAncestorRulesBudgetBytes(cfgDoc)
+	ancestorRemaining := ancestorBudget
+	ancestorCapped := make([]bool, len(docs))
+
 	remaining := budget
 	for _, idx := range priorityOrder {
 		res.LoadedFiles = append(res.LoadedFiles, docs[idx].cand.absPath)
@@ -343,13 +374,25 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 			res.TruncatedFiles = append(res.TruncatedFiles, docs[idx].cand.label)
 			continue
 		}
-		sliced, wasTrunc := truncateUTF8Safe(docs[idx].text, remaining)
+		docLimit := remaining
+		usingAncestorCap := hasProjectRules && docs[idx].cand.scope == "ancestor" && ancestorRemaining < docLimit
+		if usingAncestorCap {
+			docLimit = ancestorRemaining
+		}
+		sliced, wasTrunc := truncateUTF8Safe(docs[idx].text, docLimit)
 		alloc[idx] = sliced
 		remaining -= len(sliced)
+		if hasProjectRules && docs[idx].cand.scope == "ancestor" {
+			ancestorRemaining = max(0, ancestorRemaining-len(sliced))
+		}
 		if wasTrunc {
-			res.OverBudget = true
-			truncated[idx] = true
-			res.TruncatedFiles = append(res.TruncatedFiles, docs[idx].cand.label)
+			if usingAncestorCap && len(docs[idx].text) <= remaining+len(sliced) {
+				ancestorCapped[idx] = true
+			} else {
+				res.OverBudget = true
+				truncated[idx] = true
+				res.TruncatedFiles = append(res.TruncatedFiles, docs[idx].cand.label)
+			}
 		}
 	}
 
@@ -362,6 +405,8 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 		b.WriteString(alloc[idx])
 		if truncated[idx] {
 			b.WriteString("\n...[rule truncated at context budget]")
+		} else if ancestorCapped[idx] {
+			fmt.Fprintf(&b, "\n...[ancestor rules capped at %d bytes because workspace has project instructions; use read if omitted sections are needed]", ancestorBudget)
 		}
 		b.WriteString("\n</project_instructions>\n\n")
 	}

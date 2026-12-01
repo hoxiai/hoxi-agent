@@ -155,7 +155,7 @@ func resolveTurnContextThresholds(target llm.StreamTarget) turnContextThresholds
 	case contextLimit <= 200000:
 		triggerCap = contextLimit * compactTriggerPercent / 100
 		hardCap = contextLimit * compactHardCapPercent / 100
-	case hasLongContextPricingCliff(target.ModelID):
+	case !target.NoLongContextCliff && hasLongContextPricingCliff(target.ModelID):
 		triggerCap = min(contextLimit*compactTriggerPercent/100, cliffRegularCompactTriggerTokens)
 		hardCap = min(contextLimit*compactHardCapPercent/100, cliffRegularCompactHardCapTokens)
 	case contextLimit <= 400000:
@@ -201,36 +201,38 @@ type prefixFingerprint struct {
 }
 
 type turnContextSnapshot struct {
-	sessionID       string
-	scale           float64
-	lastPrompt      int
-	prePrunePrompt  int
-	prunedInTurn    bool
-	lastPrunePlan   pruneReplayPlan
-	lastUsage       TokenUsage
-	lastObservedAt  time.Time
-	lastFingerprint prefixFingerprint
-	prefixCacheWarm bool
+	sessionID         string
+	scale             float64
+	lastPrompt        int
+	prePrunePrompt    int
+	prunedInTurn      bool
+	lastPrunePlan     pruneReplayPlan
+	lastUsage         TokenUsage
+	lastObservedAt    time.Time
+	lastFingerprint   prefixFingerprint
+	prefixCacheWarm   bool
+	avoidInPlacePrune bool
 }
 
 type contextTokenTracker struct {
-	anchored        bool
-	anchorPrompt    int
-	anchorMsgCount  int
-	anchorSystem    string
-	anchorToolCount int
-	scale           float64
-	prefixCacheWarm bool
-	prunedInTurn    bool
-	prePrunePrompt  int
-	lastPrunePlan   pruneReplayPlan
-	lastUsage       TokenUsage
-	lastFingerprint prefixFingerprint
-	hasObservation  bool
-	observedPrompt  int
-	observedAt      time.Time
-	nowFn           func() time.Time
-	onDiagnostic    func(DiagnosticEntry)
+	anchored          bool
+	anchorPrompt      int
+	anchorMsgCount    int
+	anchorSystem      string
+	anchorToolCount   int
+	scale             float64
+	prefixCacheWarm   bool
+	avoidInPlacePrune bool
+	prunedInTurn      bool
+	prePrunePrompt    int
+	lastPrunePlan     pruneReplayPlan
+	lastUsage         TokenUsage
+	lastFingerprint   prefixFingerprint
+	hasObservation    bool
+	observedPrompt    int
+	observedAt        time.Time
+	nowFn             func() time.Time
+	onDiagnostic      func(DiagnosticEntry)
 }
 
 func newContextTokenTracker() *contextTokenTracker {
@@ -278,6 +280,9 @@ func (t *contextTokenTracker) SeedFromPriorTurn(
 	}
 	if snap.scale > 0 {
 		t.scale = snap.scale
+	}
+	if snap.avoidInPlacePrune {
+		t.avoidInPlacePrune = true
 	}
 	prev := snap.lastFingerprint
 	if !prev.valid {
@@ -372,15 +377,16 @@ func (t *contextTokenTracker) Snapshot() (turnContextSnapshot, bool) {
 		return turnContextSnapshot{}, false
 	}
 	return turnContextSnapshot{
-		scale:           t.scale,
-		lastPrompt:      t.observedPrompt,
-		prePrunePrompt:  t.prePrunePrompt,
-		prunedInTurn:    t.prunedInTurn,
-		lastPrunePlan:   t.lastPrunePlan,
-		lastUsage:       t.lastUsage,
-		lastObservedAt:  t.observedAt,
-		lastFingerprint: t.lastFingerprint,
-		prefixCacheWarm: t.prefixCacheWarm,
+		scale:             t.scale,
+		lastPrompt:        t.observedPrompt,
+		prePrunePrompt:    t.prePrunePrompt,
+		prunedInTurn:      t.prunedInTurn,
+		lastPrunePlan:     t.lastPrunePlan,
+		lastUsage:         t.lastUsage,
+		lastObservedAt:    t.observedAt,
+		lastFingerprint:   t.lastFingerprint,
+		prefixCacheWarm:   t.prefixCacheWarm,
+		avoidInPlacePrune: t.avoidInPlacePrune,
 	}, true
 }
 
@@ -406,6 +412,20 @@ func (t *contextTokenTracker) InvalidateAnchor(clearCacheWarm bool) {
 		t.prefixCacheWarm = false
 		t.lastPrunePlan = pruneReplayPlan{}
 	}
+}
+
+// ResetAfterCompaction clears anchor, warm-cache state, and the pre-compaction
+// prefix fingerprint after an intentional context checkpoint compaction so the
+// next compacted step establishes a clean baseline instead of emitting a false
+// history_mutated cache-drop alert.
+func (t *contextTokenTracker) ResetAfterCompaction() {
+	if t == nil {
+		return
+	}
+	t.InvalidateAnchor(true)
+	t.lastFingerprint = prefixFingerprint{}
+	t.prunedInTurn = false
+	t.prePrunePrompt = 0
 }
 
 // RebaseAfterPrune updates an anchored prompt-token estimate after in-place
@@ -746,6 +766,9 @@ func (t *contextTokenTracker) ObservePrefixCacheStability(
 		return nil
 	}
 	cause, shared := classifyPrefixCacheChange(prev, cur)
+	if strings.Contains(cause, "history_mutated_at=") {
+		t.avoidInPlacePrune = true
+	}
 	if u.ReportedCacheInput == 0 {
 		cause += "+cache_telemetry_omitted"
 	}
