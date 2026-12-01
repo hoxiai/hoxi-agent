@@ -351,11 +351,13 @@ func (e *Engine) runSubtask(
 			case EngineTextEnd:
 				mu.Lock()
 				if strings.TrimSpace(evt.Text) != "" {
-					if evt.Text == executorYieldNotice && receipt != nil {
-						receipt.MarkYieldedForSteer()
+					if isSubtaskYieldNotice(evt.Text) {
+						if receipt != nil {
+							receipt.MarkYieldedForSteer()
+						}
 						if latestText == "" {
 							latestText = evt.Text
-						} else if !strings.Contains(latestText, executorYieldNotice) {
+						} else if !strings.Contains(latestText, evt.Text) {
 							latestText = latestText + "\n\n" + evt.Text
 						}
 					} else {
@@ -398,8 +400,10 @@ func (e *Engine) runSubtask(
 			}
 		}),
 	}
-	if isOrchExecutor && parent.Steer != nil {
+	if parent.Steer != nil {
 		childReq.yieldOnParentSteer = parent.Steer
+	} else if parent.yieldOnParentSteer != nil {
+		childReq.yieldOnParentSteer = parent.yieldOnParentSteer
 	}
 	if !childReadOnly {
 		childReq.CommandRunner = parent.CommandRunner

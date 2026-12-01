@@ -77,7 +77,22 @@ func (t *bashTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			} else if args.WaitForExit {
 				wait = maxBgPollWait
 			}
-			st, err := bgMgr.Output(ctx, procID, wait, args.WaitForExit)
+			var (
+				st  BackgroundProcStatus
+				err error
+			)
+			if wait > 0 && tc.Steer != nil {
+				outCtx, cancelOut := context.WithCancel(ctx)
+				steerFired, stopWatch := watchSteerCancel(outCtx, tc.Steer, cancelOut)
+				st, err = bgMgr.Output(outCtx, procID, wait, args.WaitForExit)
+				stopWatch()
+				cancelOut()
+				if err != nil && ctx.Err() == nil && (steerFired() || hasPendingSteer(tc.Steer)) {
+					st, err = bgMgr.Output(ctx, procID, 0, false)
+				}
+			} else {
+				st, err = bgMgr.Output(ctx, procID, wait, args.WaitForExit)
+			}
 			if err != nil {
 				return ToolOutput{Title: "bash output " + procID, IsError: true}, err
 			}

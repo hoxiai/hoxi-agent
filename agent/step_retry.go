@@ -239,6 +239,10 @@ func (e *Engine) planStepRetry(err error, attempt int, spentWait time.Duration, 
 }
 
 func waitContextWithPulse(ctx context.Context, delay time.Duration, onPulse func()) bool {
+	return waitContextWithPulseOrSteer(ctx, delay, nil, onPulse)
+}
+
+func waitContextWithPulseOrSteer(ctx context.Context, delay time.Duration, steerCh <-chan struct{}, onPulse func()) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -252,6 +256,8 @@ func waitContextWithPulse(ctx context.Context, delay time.Duration, onPulse func
 		select {
 		case <-ctx.Done():
 			return false
+		case <-steerCh:
+			return ctx.Err() == nil
 		case <-deadlineTimer.C:
 			return ctx.Err() == nil
 		}
@@ -263,6 +269,8 @@ func waitContextWithPulse(ctx context.Context, delay time.Duration, onPulse func
 		select {
 		case <-ctx.Done():
 			return false
+		case <-steerCh:
+			return ctx.Err() == nil
 		case <-deadlineTimer.C:
 			return ctx.Err() == nil
 		case <-pulseTicker.C:
@@ -277,10 +285,14 @@ func (e *Engine) waitForStepRetry(
 	subtaskDepth int,
 	attempt int,
 	dec stepRetryDecision,
+	steerSrc SteerSource,
 	emit func(EngineEvent),
 ) bool {
 	if ctx.Err() != nil {
 		return false
+	}
+	if hasPendingSteer(steerSrc) {
+		return true
 	}
 	nextUnixMs := time.Now().Add(dec.delay).UnixMilli()
 	showUI := subtaskDepth == 0 && !dec.silentUI && dec.delay > 0 && emit != nil
@@ -299,7 +311,7 @@ func (e *Engine) waitForStepRetry(
 		}
 	}
 	emitRetry()
-	if !waitContextWithPulse(ctx, dec.delay, emitRetry) {
+	if !waitContextWithPulseOrSteer(ctx, dec.delay, steerNotifyCh(steerSrc), emitRetry) {
 		return false
 	}
 	if showUI {

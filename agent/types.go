@@ -375,6 +375,14 @@ type SteerWaitSource interface {
 	NotifyCh() <-chan struct{}
 }
 
+// SteerConfigSource optionally exposes mid-turn configuration changes (mode,
+// provider, model, effort) attached to the most recently drained steering item.
+// All return types are Go built-ins so external hosts can satisfy it via
+// structural typing across module minor versions.
+type SteerConfigSource interface {
+	TakeSteerConfig() (mode, providerID, modelID, effort string)
+}
+
 // BackgroundPromotedError signals that a foreground command was seamlessly promoted
 // into a session-owned background job (on user steering or foreground timeout).
 type BackgroundPromotedError struct {

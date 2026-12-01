@@ -220,39 +220,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	if err != nil {
 		return err
 	}
-	origMode := strings.TrimSpace(req.Mode)
-	if origMode == "" {
-		origMode = "build"
-	}
-	effectiveMode := origMode
-	callerSystem := req.System
-	if req.SubtaskDepth == 0 {
-		if spec, ok := agentMap[strings.ToLower(origMode)]; ok {
-			if req.MaxSteps <= 0 && spec.Steps > 0 {
-				req.MaxSteps = spec.Steps
-			}
-			if strings.TrimSpace(req.ModelID) == "" && strings.TrimSpace(spec.Model) != "" {
-				if p, m := llm.SplitModelRef(spec.Model); m != "" {
-					if p != "" {
-						req.ProviderID = p
-					}
-					req.ModelID = m
-				}
-			}
-			if p := strings.TrimSpace(spec.Prompt); p != "" && !strings.Contains(callerSystem, p) {
-				if strings.TrimSpace(callerSystem) == "" {
-					callerSystem = p
-				} else {
-					callerSystem = p + "\n\n" + callerSystem
-				}
-			}
-			if spec.ReadOnly {
-				effectiveMode = "plan"
-			}
-		} else if strings.EqualFold(origMode, "ask") {
-			effectiveMode = "plan"
-		}
-	}
+	origMode, effectiveMode, callerSystem := resolveInitialTurnMode(&req, agentMap)
 	target := e.stream.ResolveStreamTarget(req.ProviderID, req.ModelID)
 	if !target.HasEndpoint {
 		return fmt.Errorf("no HTTP endpoint configured for %s/%s", req.ProviderID, req.ModelID)
@@ -387,17 +355,28 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 	}
 	var totalRetryWait time.Duration
+	watchSteer := activeSteerWatchSource(req)
+	steerState := steerTurnState{
+		req: &req, execReq: &execReq, origMode: &origMode, effectiveMode: &effectiveMode,
+		callerSystem: &callerSystem, target: &target, drv: &drv, systemPrompt: &systemPrompt,
+		toolSpecs: &toolSpecs, compactLimit: &compactLimit, contextThresholds: &contextThresholds,
+		effectiveEffort: &effectiveEffort, effectiveFast: &effectiveFast, maxSteps: &maxSteps,
+		msgs: &msgs, catalog: &catalog, tokenTracker: tokenTracker,
+		agentMap: agentMap, cfgDoc: cfgDoc, externalCollab: externalCollab, emit: emit,
+	}
 	for step := 1; step <= maxSteps; step++ {
+		steerState.step = step
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if req.SubtaskDepth > 0 && step > 1 && hasPendingParentSteer(req.yieldOnParentSteer) {
-			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: executorYieldNotice})
+		if req.SubtaskDepth > 0 && hasPendingSteer(req.yieldOnParentSteer) {
+			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 			return nil
 		}
 		if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
 			msgs = append(msgs, steered...)
+			e.applySteerConfigUpdate(steerState)
 		}
 		if foldUnsignedToolSteps && !tailToolExchangeHasSignedThinking(msgs) {
 			var recovered bool
@@ -489,13 +468,26 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 
 		postThinkingRetries := 0
+		interruptedBySteer := false
 		for attempt := 0; ; attempt++ {
+			if ctx.Err() == nil && hasPendingSteer(watchSteer) {
+				interruptedBySteer = true
+				stepErr = nil
+				break
+			}
 			openStarted := time.Now()
 			stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
+			steerFired, stopSteerWatch := watchSteerCancel(stepStreamCtx, watchSteer, cancelStepStream)
 			resp, openErr := e.stream.OpenStream(stepStreamCtx, httpReq)
 			headerLatency := time.Since(openStarted)
 			if openErr != nil {
+				stopSteerWatch()
 				cancelStepStream()
+				if ctx.Err() == nil && (steerFired() || hasPendingSteer(watchSteer)) {
+					interruptedBySteer = true
+					stepErr = nil
+					break
+				}
 				if target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, openErr) {
 					target.Protocol = llm.ProtocolOpenAI
 					target.FallbackOpenAI = false
@@ -554,8 +546,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 						if llm.IsHTTP2ProtocolError(openErr) {
 							httpReq.ForceHTTP1 = true
 						}
-						if !e.waitForStepRetry(ctx, step, req.SubtaskDepth, attempt+1, dec, emit) {
+						if !e.waitForStepRetry(ctx, step, req.SubtaskDepth, attempt+1, dec, watchSteer, emit) {
 							return ctx.Err()
+						}
+						if ctx.Err() == nil && hasPendingSteer(watchSteer) {
+							interruptedBySteer = true
+							stepErr = nil
+							break
 						}
 						totalRetryWait += dec.delay
 						continue
@@ -572,9 +569,15 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				emit(evt)
 			})
 			_ = resp.Body.Close()
+			stopSteerWatch()
 			cancelStepStream()
 			if parseErr == nil {
 				e.reportStreamOutcome(ctx, target, headerLatency, nil)
+				stepErr = nil
+				break
+			}
+			if ctx.Err() == nil && (steerFired() || hasPendingSteer(watchSteer)) {
+				interruptedBySteer = true
 				stepErr = nil
 				break
 			}
@@ -642,14 +645,34 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 					if llm.IsHTTP2ProtocolError(parseErr) {
 						httpReq.ForceHTTP1 = true
 					}
-					if !e.waitForStepRetry(ctx, step, req.SubtaskDepth, attempt+1, dec, emit) {
+					if !e.waitForStepRetry(ctx, step, req.SubtaskDepth, attempt+1, dec, watchSteer, emit) {
 						return ctx.Err()
+					}
+					if ctx.Err() == nil && hasPendingSteer(watchSteer) {
+						interruptedBySteer = true
+						stepErr = nil
+						break
 					}
 					totalRetryWait += dec.delay
 					continue
 				}
 			}
 			return parseErr
+		}
+		if interruptedBySteer {
+			if req.SubtaskDepth > 0 && hasPendingSteer(req.yieldOnParentSteer) {
+				if streamed.visibleTextLen == 0 {
+					discardAbortedThinkingParts(step, streamed.emittedThinkPartIDs, emit)
+				}
+				emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
+				emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
+				return nil
+			}
+			msgs = applyMidStreamSteerResult(step, streamed, msgs, emit)
+			if step == maxSteps {
+				maxSteps++
+			}
+			continue
 		}
 		if stepErr != nil {
 			return stepErr
@@ -701,11 +724,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "content_filter"})
 				return nil
 			}
-			if step < maxSteps {
-				if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
-					msgs = append(msgs, steered...)
-					continue
+			if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
+				msgs = append(msgs, steered...)
+				e.applySteerConfigUpdate(steerState)
+				if step == maxSteps {
+					maxSteps++
 				}
+				continue
 			}
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 			return nil
@@ -744,37 +769,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 		msgs = append(msgs, Message{Role: RoleUser, Content: resultBlocks})
 		if promoteToBuild {
-			prevMode := effectiveMode
-			effectiveMode = "build"
-			origMode = "build"
-			execReq.Mode = "build"
-			if spec, ok := agentMap["plan"]; ok && strings.TrimSpace(spec.Prompt) != "" {
-				callerSystem = strings.TrimSpace(strings.Replace(callerSystem, strings.TrimSpace(spec.Prompt), "", 1))
-			}
-			systemPrompt, _ = buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, drv.SystemPromptPatch(), effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
-			catalog.configureTaskPolicy(origMode, agentMap, cfgDoc)
-			if isOrchestratorActive(req) {
-				catalog.configureOrchestrator(true, effectiveMode)
-				systemPrompt = appendSystemPromptSuffix(systemPrompt, orchestratorProtocolGuidance)
-			}
-			buildMaxSteps, _ := resolveEffectiveMaxSteps(req.MaxSteps, "build", req.SubtaskDepth, cfgDoc)
-			if step+buildMaxSteps > maxSteps {
-				maxSteps = step + buildMaxSteps
-			}
-			emit(EngineEvent{
-				Kind: EngineModePromoted,
-				Step: step,
-				Text: "build",
-				Metadata: map[string]any{
-					"from": prevMode,
-					"to":   "build",
-				},
-			})
+			e.promoteTurnModeToBuild(steerState)
 		}
-		if promoteToBuild {
-			toolSpecs = catalog.specs(e.registry, effectiveMode, req.SubtaskDepth)
-			compactLimit = effectiveCompactContextLimit(target.ContextLimit, toolSpecs)
-			tokenTracker.InvalidateAnchor(true)
+		if step == maxSteps && hasPendingSteer(req.Steer) {
+			maxSteps++
 		}
 		if step == maxSteps {
 			if finalBlocks, ok := e.runGracefulFinalizeStep(ctx, drv, target, req, systemPrompt, msgs, toolSpecs, maxOut, compactLimit, contextThresholds, tokenTracker, maxSteps, effectiveEffort, foldUnsignedToolSteps, nextPartID, emit); ok {

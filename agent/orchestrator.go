@@ -26,11 +26,7 @@ func isOrchestratorActive(req TurnRequest) bool {
 }
 
 func hasPendingParentSteer(src SteerSource) bool {
-	if src == nil {
-		return false
-	}
-	ws, ok := src.(SteerWaitSource)
-	return ok && ws.HasPending()
+	return hasPendingSteer(src)
 }
 
 func isOrchestratorDirectExecutionTool(name string) bool {

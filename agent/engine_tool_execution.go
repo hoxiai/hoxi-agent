@@ -142,6 +142,7 @@ func (e *Engine) executeToolCalls(
 		effectiveConfig:         req.effectiveConfig,
 		HostInvoke:              req.HostInvoke,
 	}
+	watchSrc := activeSteerWatchSource(req)
 	if req.SubtaskDepth == 0 {
 		tc.Steer = req.Steer
 		parentReq := req
@@ -149,6 +150,8 @@ func (e *Engine) executeToolCalls(
 		tc.RunSubtask = func(subCtx context.Context, subReq SubtaskRequest) (SubtaskResult, error) {
 			return e.runSubtask(subCtx, parentReq, req.Mode, agentMap, cfgDoc, subReq, emit)
 		}
+	} else if watchSrc != nil {
+		tc.Steer = readOnlySteerWaitSource{src: watchSrc}
 	}
 
 	for i, c := range calls {
@@ -176,6 +179,12 @@ func (e *Engine) executeToolCalls(
 		if ctx.Err() != nil {
 			for k := i; k < len(calls); k++ {
 				results[k] = ToolOutput{Title: calls[k].Name, Output: ctx.Err().Error(), IsError: true}
+			}
+			break
+		}
+		if hasPendingSteer(watchSrc) {
+			for k := i; k < len(calls); k++ {
+				results[k] = emitSteerSkippedTool(step, calls[k], partIDs[k], emit)
 			}
 			break
 		}
@@ -269,7 +278,26 @@ func (e *Engine) runSingleTool(
 		})
 		return ToolOutput{Title: call.Name, Output: blockMsg, IsError: true}
 	}
-	out, err := e.registry.Execute(ctx, callTC, call, permHook)
+	toolCtx := ctx
+	var (
+		steerFired func() bool
+		stopWatch  func()
+		cancelTool context.CancelFunc
+	)
+	if isSteerInterruptibleReadTool(call.Name) && tc.Steer != nil {
+		toolCtx, cancelTool = context.WithCancel(ctx)
+		steerFired, stopWatch = watchSteerCancel(toolCtx, tc.Steer, cancelTool)
+	}
+	out, err := e.registry.Execute(toolCtx, callTC, call, permHook)
+	if stopWatch != nil {
+		stopWatch()
+	}
+	if cancelTool != nil {
+		cancelTool()
+	}
+	if err != nil && ctx.Err() == nil && steerFired != nil && (steerFired() || hasPendingSteer(tc.Steer)) {
+		return emitSteerCancelledTool(step, call, partID, emit)
+	}
 	if isEphemeralScreenshotTool(call.Name) {
 		trigger := maxLiveToolScreenshots
 		if tc.relaxedScreenshotBudget {
