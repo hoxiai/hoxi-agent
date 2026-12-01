@@ -206,6 +206,7 @@ type turnContextSnapshot struct {
 	lastPrompt      int
 	prePrunePrompt  int
 	prunedInTurn    bool
+	lastPrunePlan   pruneReplayPlan
 	lastUsage       TokenUsage
 	lastObservedAt  time.Time
 	lastFingerprint prefixFingerprint
@@ -222,6 +223,7 @@ type contextTokenTracker struct {
 	prefixCacheWarm bool
 	prunedInTurn    bool
 	prePrunePrompt  int
+	lastPrunePlan   pruneReplayPlan
 	lastUsage       TokenUsage
 	lastFingerprint prefixFingerprint
 	hasObservation  bool
@@ -307,6 +309,9 @@ func (t *contextTokenTracker) SeedFromPriorTurn(
 	if snap.prunedInTurn {
 		t.prunedInTurn = true
 		t.prePrunePrompt = max(t.prePrunePrompt, snap.prePrunePrompt)
+		if snap.lastPrunePlan.active {
+			t.lastPrunePlan = snap.lastPrunePlan
+		}
 	}
 }
 
@@ -332,19 +337,32 @@ func (t *contextTokenTracker) SeedFromPriorTurnWithPrune(
 		return msgs
 	}
 	prefix := msgs[:prefixLen]
+	tryAdopt := func(cand []Message, changed bool) ([]Message, bool) {
+		if !changed {
+			return nil, false
+		}
+		candFP := computePrefixFingerprint(cacheKey, fullSystem, toolSpecs, cand, 0)
+		if candFP.cacheKeyHash != prev.cacheKeyHash || candFP.systemHash != prev.systemHash || candFP.toolsHash != prev.toolsHash || !prefixHashesMatch(prev.msgHashes, candFP.msgHashes) {
+			return nil, false
+		}
+		restored := append([]Message(nil), msgs...)
+		copy(restored, cand)
+		t.SeedFromPriorTurn(snap, now, cacheKey, fullSystem, toolSpecs, restored)
+		return restored, true
+	}
+	if snap.lastPrunePlan.active {
+		if cand, changed := replayPrunePlan(prefix, fullSystem, worktreeDir, snap.lastPrunePlan); changed {
+			if restored, ok := tryAdopt(cand, changed); ok {
+				return restored
+			}
+		}
+	}
 	baseTotal := max(t.EstimateTotalTokens(prefix, fullSystem, toolSpecs), snap.prePrunePrompt)
 	cand, changed := pruneMeasuredToolResults(prefix, fullSystem, worktreeDir, thresholds, baseTotal, t.Scale())
-	if !changed {
-		return msgs
+	if restored, ok := tryAdopt(cand, changed); ok {
+		return restored
 	}
-	candFP := computePrefixFingerprint(cacheKey, fullSystem, toolSpecs, cand, 0)
-	if candFP.cacheKeyHash != prev.cacheKeyHash || candFP.systemHash != prev.systemHash || candFP.toolsHash != prev.toolsHash || !prefixHashesMatch(prev.msgHashes, candFP.msgHashes) {
-		return msgs
-	}
-	restored := append([]Message(nil), msgs...)
-	copy(restored, cand)
-	t.SeedFromPriorTurn(snap, now, cacheKey, fullSystem, toolSpecs, restored)
-	return restored
+	return msgs
 }
 
 // Snapshot returns a zero-body summary of the latest observed provider step
@@ -358,6 +376,7 @@ func (t *contextTokenTracker) Snapshot() (turnContextSnapshot, bool) {
 		lastPrompt:      t.observedPrompt,
 		prePrunePrompt:  t.prePrunePrompt,
 		prunedInTurn:    t.prunedInTurn,
+		lastPrunePlan:   t.lastPrunePlan,
 		lastUsage:       t.lastUsage,
 		lastObservedAt:  t.observedAt,
 		lastFingerprint: t.lastFingerprint,
@@ -385,6 +404,7 @@ func (t *contextTokenTracker) InvalidateAnchor(clearCacheWarm bool) {
 	t.anchorMsgCount = 0
 	if clearCacheWarm {
 		t.prefixCacheWarm = false
+		t.lastPrunePlan = pruneReplayPlan{}
 	}
 }
 
@@ -519,11 +539,20 @@ func pruneOldToolResultsWithBudget(
 		return msgs, false
 	}
 	baseTotal := tracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs)
-	return pruneMeasuredToolResults(msgs, fullSystem, worktreeDir, thresholds, baseTotal, tracker.Scale())
+	out, changed, plan := pruneMeasuredToolResultsWithPlan(msgs, fullSystem, worktreeDir, thresholds, baseTotal, tracker.Scale())
+	if changed && plan.active && tracker != nil {
+		tracker.lastPrunePlan = plan
+	}
+	return out, changed
 }
 
 // Apply the same pruning and signature invalidation to live and replayed prefixes.
 func pruneMeasuredToolResults(msgs []Message, fullSystem, worktreeDir string, thresholds turnContextThresholds, baseTotal int, scale float64) ([]Message, bool) {
+	out, changed, _ := pruneMeasuredToolResultsWithPlan(msgs, fullSystem, worktreeDir, thresholds, baseTotal, scale)
+	return out, changed
+}
+
+func pruneMeasuredToolResultsWithPlan(msgs []Message, fullSystem, worktreeDir string, thresholds turnContextThresholds, baseTotal int, scale float64) ([]Message, bool, pruneReplayPlan) {
 	baseHeuristic := estimateTokens(msgs, fullSystem)
 	measure := func(cand []Message) int {
 		if len(cand) == len(msgs) && len(cand) > 0 && &cand[0] == &msgs[0] {
@@ -536,7 +565,7 @@ func pruneMeasuredToolResults(msgs []Message, fullSystem, worktreeDir string, th
 		}
 		return max(0, baseTotal-scaleTokenCount(delta, scale))
 	}
-	pruned := pruneOldToolResultsCore(
+	pruned, plan := pruneOldToolResultsCoreWithPlan(
 		msgs,
 		fullSystem,
 		worktreeDir,
@@ -546,7 +575,7 @@ func pruneMeasuredToolResults(msgs []Message, fullSystem, worktreeDir string, th
 		measure,
 	)
 	out := stripPrefixInvalidatedHistoricalThinking(msgs, pruned)
-	return out, messagesSliceMutated(msgs, out)
+	return out, messagesSliceMutated(msgs, out), plan
 }
 
 func messagesSliceMutated(before, after []Message) bool {

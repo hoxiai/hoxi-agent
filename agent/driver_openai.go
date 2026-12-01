@@ -278,7 +278,7 @@ func (d *openaiDriver) buildChatCompletionsRequest(req ModelRequest) (llm.Stream
 	if req.MaxTokens > 0 {
 		payload["max_completion_tokens"] = req.MaxTokens
 	}
-	if eff := strings.TrimSpace(req.Effort); eff != "" && eff != "none" {
+	if eff := openaiReasoningEffort(req); eff != "" {
 		payload["reasoning_effort"] = eff
 	}
 	if len(req.Tools) > 0 {

@@ -334,3 +334,61 @@ func TestGeminiLocalCallIDAcrossResponses(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+func TestOpenAIDriversOmitReasoningForNonReasoningModelsAndClampVariants(t *testing.T) {
+	baseMsgs := []Message{{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Summarize"}}}}
+	for _, responsesAPI := range []bool{false, true} {
+		drv := newOpenAIDriver(responsesAPI)
+		for _, mid := range []string{"gpt-4.1-mini", "gpt-4o-mini", "gpt-4o", "gpt-4.1-nano", "gpt-4-0613", "gpt-4-turbo", "gpt-4.5-preview", "gpt-3.5-turbo"} {
+			req, err := drv.BuildRequest(ModelRequest{
+				Target:   llm.StreamTarget{ProviderID: "openai", ModelID: mid, Protocol: llm.ProtocolOpenAI},
+				Effort:   "low",
+				Messages: baseMsgs,
+			})
+			if err != nil {
+				t.Fatalf("BuildRequest(%s, responses=%v) failed: %v", mid, responsesAPI, err)
+			}
+			if strings.Contains(string(req.Body), `"reasoning_effort"`) || strings.Contains(string(req.Body), `"reasoning"`) {
+				t.Fatalf("non-reasoning OpenAI model %s must not receive reasoning effort (responses=%v): %s", mid, responsesAPI, req.Body)
+			}
+		}
+
+		// Reasoning models still receive reasoning effort when no variants filter it out.
+		for _, mid := range []string{"gpt-5", "o4-mini"} {
+			req, err := drv.BuildRequest(ModelRequest{
+				Target:   llm.StreamTarget{ProviderID: "openai", ModelID: mid, Protocol: llm.ProtocolOpenAI},
+				Effort:   "low",
+				Messages: baseMsgs,
+			})
+			if err != nil {
+				t.Fatalf("BuildRequest(%s, responses=%v) failed: %v", mid, responsesAPI, err)
+			}
+			if !strings.Contains(string(req.Body), `"low"`) {
+				t.Fatalf("reasoning OpenAI model %s must preserve reasoning effort (responses=%v): %s", mid, responsesAPI, req.Body)
+			}
+		}
+
+		// Configured variants clamp unsupported effort tiers (both explicit value and key-only variant maps).
+		for _, variants := range []map[string]any{
+			{"high": map[string]any{"reasoningEffort": "high"}},
+			{"high": map[string]any{"reasoning_effort": "high"}},
+			{"high": map[string]any{}},
+		} {
+			req, err := drv.BuildRequest(ModelRequest{
+				Target: llm.StreamTarget{
+					ProviderID: "openai",
+					ModelID:    "gpt-5-pro",
+					Variants:   variants,
+				},
+				Effort:   "low",
+				Messages: baseMsgs,
+			})
+			if err != nil {
+				t.Fatalf("BuildRequest(gpt-5-pro, responses=%v) failed: %v", responsesAPI, err)
+			}
+			if !strings.Contains(string(req.Body), `"high"`) {
+				t.Fatalf("expected variant clamping to high (responses=%v, variants=%+v): %s", responsesAPI, variants, req.Body)
+			}
+		}
+	}
+}

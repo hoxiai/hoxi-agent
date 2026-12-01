@@ -178,6 +178,17 @@ func TestBashOutputCompactionAndStreaming(t *testing.T) {
 		t.Fatalf("expected passing check output to be condensed, got len=%d:\n%s", len(condensed), condensed)
 	}
 
+	// Passing go test output with t.Log lines (file_test.go:42: msg) must still condense when exit code is 0
+	var logPassLines []string
+	for i := 0; i < 120; i++ {
+		logPassLines = append(logPassLines, fmt.Sprintf("    worker_test.go:%d: completed iteration %03d cleanly", i+10, i))
+	}
+	logPassLines = append(logPassLines, "PASS", "ok  \tgithub.com/acme/worker\t0.120s")
+	condensedLogs := compactBashToolOutput(json.RawMessage(`{"command":"go test -v ./..."}`), strings.Join(logPassLines, "\n"), false, maxToolOutputBytes)
+	if !strings.Contains(condensedLogs, "lines of passing check output omitted") {
+		t.Fatalf("expected passing go test log with t.Log lines to condense, got len=%d", len(condensedLogs))
+	}
+
 	// Large (> 32 KiB) output with a compiler error in the middle preserves failure excerpt
 	var midLines []string
 	for i := 0; i < 450; i++ {

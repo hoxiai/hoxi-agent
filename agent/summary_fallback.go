@@ -51,6 +51,22 @@ func (e *Engine) overflowSummaryModel(provider, model string) (string, string) {
 func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 	exchanges, index := indexPruneToolExchanges(msgs, len(msgs), newPrunePathNormalizer(worktree))
 	type position struct{ i, j int }
+	lastComputer := position{-1, -1}
+	{
+		tmpUses := map[string]string{}
+		for i, m := range msgs {
+			for j, b := range m.Content {
+				if m.Role == RoleAssistant && b.Type == ContentToolUse && b.ID != "" {
+					call, _ := resolveHostProxy(ToolCall{Name: b.Name, Input: b.Input})
+					tmpUses[b.ID] = strings.ToLower(strings.TrimSpace(call.Name))
+				} else if m.Role == RoleUser && b.Type == ContentToolResult && !b.IsError {
+					if tmpUses[b.ToolUseID] == "hoxi_computer" {
+						lastComputer = position{i, j}
+					}
+				}
+			}
+		}
+	}
 	uses := map[string]position{}
 	out := append([]Message(nil), msgs...)
 	changed := make([]bool, len(msgs))
@@ -76,6 +92,19 @@ func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 				continue
 			}
 			call := msgs[pos.i].Content[pos.j]
+			resolvedCall, isProxy := resolveHostProxy(ToolCall{Name: call.Name, Input: call.Input})
+			if strings.EqualFold(strings.TrimSpace(resolvedCall.Name), "hoxi_computer") {
+				if (position{i, j}) != lastComputer && len(b.Text) > 4096 {
+					if compact, ok := summarizeComputerToolOutput(b.Text); ok {
+						b.Text = compact
+						set(position{i, j}, b)
+					}
+				}
+				continue
+			}
+			if isProxy {
+				continue
+			}
 			switch call.Name {
 			case "write", "apply_patch":
 				if len(call.Input) > 4096 {
@@ -97,7 +126,7 @@ func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 					body = fmt.Sprintf("[superseded read of %s, %d bytes]", exchanges[idx].readSpan.displayPath, len(body))
 				} else {
 					var args struct{ Command string }
-					if json.Unmarshal(call.Input, &args) != nil || !verificationRe.MatchString(args.Command) || failureMarkerRe.MatchString(body) {
+					if json.Unmarshal(call.Input, &args) != nil || !verificationRe.MatchString(args.Command) || passingCheckFailureRe.MatchString(body) {
 						continue
 					}
 					log, handle := splitBashForegroundLogHandle(body)

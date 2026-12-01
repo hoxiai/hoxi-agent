@@ -36,7 +36,7 @@ func isGeneratedImageTool(toolName string) bool {
 
 func isOtherMediaTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "hoxi_computer", "hoxi_browser", "mcp_call_tool", "hoxi_tools":
+	case "hoxi_computer", "hoxi_browser", "mcp_call_tool", "hoxi_tools", "read":
 		return true
 	default:
 		return false

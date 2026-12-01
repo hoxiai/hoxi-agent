@@ -55,8 +55,14 @@ func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, tr
 	}
 	maxOut = min(maxOut, contextLimit/4)
 	// One byte per input token is deliberately conservative for arbitrary code
-	// and multilingual text. Reserve space for the prompt and response framing.
-	chunkBytes := min(100000, contextLimit-maxOut-2048)
+	// and multilingual text. Scale the ceiling on >=200K windows so long sessions
+	// compact in 1-2 calls instead of 7-8 serial chunks (adaptive halving below
+	// remains the safety net if any chunk ever overflows or truncates).
+	maxChunkBytes := 100000
+	if contextLimit >= 200000 {
+		maxChunkBytes = 320000
+	}
+	chunkBytes := min(maxChunkBytes, contextLimit-maxOut-2048)
 	if chunkBytes < 1024 || maxOut <= 0 {
 		return "", fmt.Errorf("model context window is too small for summarization")
 	}
@@ -152,12 +158,22 @@ func splitSummaryTranscript(text string, maxBytes int) []string {
 	return chunks
 }
 
+func summarizeEffortForTarget(target llm.StreamTarget) string {
+	if isKnownNonReasoningOpenAIModel(target.ModelID) {
+		return ""
+	}
+	if (target.Protocol == llm.ProtocolAnthropic || target.Protocol == llm.ProtocolGoogle) && len(target.Variants) == 0 {
+		return ""
+	}
+	return "low"
+}
+
 func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, drv ModelDriver, maxOut int, transcript string, record func(TokenUsage)) (string, error) {
 	httpReq, err := drv.BuildRequest(ModelRequest{
 		Target:    target,
 		System:    compactionSystemPrompt,
 		MaxTokens: maxOut,
-		Effort:    "low",
+		Effort:    summarizeEffortForTarget(target),
 		Messages: []Message{{
 			Role: RoleUser,
 			Content: []ContentBlock{{

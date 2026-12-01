@@ -8,7 +8,48 @@ import (
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
-var openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
+var (
+	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
+	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5)(?:$|[._:-])`)
+)
+
+// isKnownNonReasoningOpenAIModel reports whether modelID belongs to an OpenAI
+// chat family (e.g. gpt-4o, gpt-4.1-mini, gpt-4.1-nano) that rejects
+// reasoning_effort / reasoning.effort with HTTP 400.
+func isKnownNonReasoningOpenAIModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	return nonReasoningOpenAIModelRe.MatchString(lower)
+}
+
+// openaiReasoningEffort resolves the effective effort string for OpenAI Chat
+// and Responses payloads. Known non-reasoning models omit the field entirely;
+// when Target.Variants is populated, effort is clamped to configured variants.
+func openaiReasoningEffort(req ModelRequest) string {
+	eff := llm.NormalizeEffortName(req.Effort)
+	if eff == "" || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
+		return ""
+	}
+	if len(req.Target.Variants) == 0 {
+		return eff
+	}
+	clamped, variant := reasoningVariantWithKey(req)
+	if variant == nil {
+		return ""
+	}
+	for _, key := range []string{"reasoningEffort", "reasoning_effort", "effort"} {
+		if v, _ := variant[key].(string); strings.TrimSpace(v) != "" {
+			v = strings.TrimSpace(v)
+			if strings.EqualFold(v, "none") {
+				return ""
+			}
+			return v
+		}
+	}
+	return clamped
+}
 
 // isOpenAIResponsesReasoningModel reports whether modelID supports encrypted
 // reasoning persistence on stateless (store=false) OpenAI Responses requests.
@@ -24,9 +65,14 @@ func isOpenAIResponsesReasoningModel(modelID string) bool {
 // Empty variants explicitly mean that this model has no configured reasoning
 // options; never add unsupported parameters just because the UI has an effort.
 func reasoningVariant(req ModelRequest) map[string]any {
+	_, variant := reasoningVariantWithKey(req)
+	return variant
+}
+
+func reasoningVariantWithKey(req ModelRequest) (string, map[string]any) {
 	effort := llm.NormalizeEffortName(req.Effort)
 	if effort == "" || len(req.Target.Variants) == 0 {
-		return nil
+		return "", nil
 	}
 	var supported []string
 	for key, raw := range req.Target.Variants {
@@ -37,11 +83,11 @@ func reasoningVariant(req ModelRequest) map[string]any {
 		}
 	}
 	if len(supported) == 0 {
-		return nil
+		return "", nil
 	}
 	effort = llm.ClampEffortToSupported(effort, supported, "")
 	variant, _ := req.Target.Variants[effort].(map[string]any)
-	return variant
+	return effort, variant
 }
 
 func anthropicThinking(req ModelRequest, maxTokens int) (map[string]any, string, error) {

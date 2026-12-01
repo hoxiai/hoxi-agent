@@ -124,7 +124,7 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 	if req.MaxTokens > 0 && !codexBackend {
 		payload["max_output_tokens"] = req.MaxTokens
 	}
-	if eff := strings.TrimSpace(req.Effort); eff != "" && eff != "none" {
+	if eff := openaiReasoningEffort(req); eff != "" {
 		rMap := map[string]string{"effort": eff}
 		if codexBackend {
 			rMap["summary"] = "auto"

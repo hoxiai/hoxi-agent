@@ -78,19 +78,36 @@ func pruneOldToolResultsInWorkspace(msgs []Message, system, worktreeDir string, 
 	})
 }
 
+type pruneReplayPlan struct {
+	active      bool
+	cutoff      int
+	minToolLen  int
+	richPreview bool
+}
+
 func pruneOldToolResultsCore(
 	msgs []Message,
 	system, worktreeDir string,
 	contextLimit, triggerTokens, hardCapTokens int,
 	measure func([]Message) int,
 ) []Message {
+	pruned, _ := pruneOldToolResultsCoreWithPlan(msgs, system, worktreeDir, contextLimit, triggerTokens, hardCapTokens, measure)
+	return pruned
+}
+
+func pruneOldToolResultsCoreWithPlan(
+	msgs []Message,
+	system, worktreeDir string,
+	contextLimit, triggerTokens, hardCapTokens int,
+	measure func([]Message) int,
+) ([]Message, pruneReplayPlan) {
 	msgs = sanitizeMessagesUTF8(msgs)
 	msgs = pruneStaleToolScreenshots(msgs)
 	if contextLimit <= 0 {
 		contextLimit = 128000
 	}
 	if measure(msgs) <= triggerTokens {
-		return msgs
+		return msgs, pruneReplayPlan{}
 	}
 
 	effectiveRoot := strings.TrimSpace(worktreeDir)
@@ -105,19 +122,23 @@ func pruneOldToolResultsCore(
 	rawCutoff := len(msgs) - keepRecent
 
 	pruned := msgs
+	var plan pruneReplayPlan
 	if rawCutoff > 0 {
 		quantizedCutoff := (rawCutoff / compactChunkStride) * compactChunkStride
 		if quantizedCutoff <= 0 {
 			const smallStride = 4
 			if smallCutoff := (rawCutoff / smallStride) * smallStride; smallCutoff > 0 {
 				pruned = pruneToolOutputsBeforeWithNorm(msgs, smallCutoff, minToolLen, richPreview, norm)
+				plan = pruneReplayPlan{active: true, cutoff: smallCutoff, minToolLen: minToolLen, richPreview: richPreview}
 			} else {
 				pruned = pruneToolOutputsBeforeWithNorm(msgs, rawCutoff, minToolLen, richPreview, norm)
+				plan = pruneReplayPlan{active: true, cutoff: rawCutoff, minToolLen: minToolLen, richPreview: richPreview}
 			}
 		} else {
 			targetTokens := triggerTokens * compactTargetPercent / 100
 			for stride := compactChunkStride; stride <= quantizedCutoff; stride += compactChunkStride {
 				pruned = pruneToolOutputsBeforeWithNorm(msgs, stride, minToolLen, richPreview, norm)
+				plan = pruneReplayPlan{active: true, cutoff: stride, minToolLen: minToolLen, richPreview: richPreview}
 				if measure(pruned) <= targetTokens {
 					break
 				}
@@ -126,6 +147,7 @@ func pruneOldToolResultsCore(
 
 		if measure(pruned) > hardCapTokens {
 			pruned = pruneToolOutputsBeforeWithNorm(msgs, rawCutoff, minToolLen, richPreview, norm)
+			plan = pruneReplayPlan{active: true, cutoff: rawCutoff, minToolLen: minToolLen, richPreview: richPreview}
 		}
 	}
 
@@ -133,9 +155,24 @@ func pruneOldToolResultsCore(
 		tightCutoff := len(msgs) - compactMinKeepRecentMsgs
 		if tightCutoff > 0 {
 			pruned = pruneToolOutputsBeforeWithNorm(msgs, tightCutoff, compactTightMinToolLen, false, norm)
+			plan = pruneReplayPlan{active: true, cutoff: tightCutoff, minToolLen: compactTightMinToolLen, richPreview: false}
 		}
 	}
-	return pruned
+	return pruned, plan
+}
+
+func replayPrunePlan(msgs []Message, system, worktreeDir string, plan pruneReplayPlan) ([]Message, bool) {
+	if !plan.active || plan.cutoff <= 0 || plan.cutoff > len(msgs) {
+		return msgs, false
+	}
+	base := pruneStaleToolScreenshots(sanitizeMessagesUTF8(msgs))
+	effectiveRoot := strings.TrimSpace(worktreeDir)
+	if effectiveRoot == "" {
+		effectiveRoot = extractWorkspaceRootFromSystem(system)
+	}
+	pruned := pruneToolOutputsBeforeWithNorm(base, plan.cutoff, plan.minToolLen, plan.richPreview, newPrunePathNormalizer(effectiveRoot))
+	out := stripPrefixInvalidatedHistoricalThinking(msgs, pruned)
+	return out, messagesSliceMutated(msgs, out)
 }
 
 const minProactiveCompactContextLimit = 16000

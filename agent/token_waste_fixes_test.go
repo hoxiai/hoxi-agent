@@ -250,3 +250,75 @@ func TestIdenticalRuleCopiesAreRenderedOnce(t *testing.T) {
 		t.Fatalf("duplicate bytes must not count toward the rules budget, got %d", res.TotalBytes)
 	}
 }
+
+func TestLargeWindowSummarizeUsesScaledChunkBudgetAndPreservesNonReasoningEconomy(t *testing.T) {
+	calls := 0
+	var seenBodies []string
+	client := &fakeStreamClient{
+		target: llm.StreamTarget{
+			ProviderID:   "openai",
+			ModelID:      "gpt-4.1-mini",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 400000,
+			OutputLimit:  8192,
+		},
+		openFn: func(_ context.Context, req llm.StreamHTTPRequest) (string, error) {
+			calls++
+			seenBodies = append(seenBodies, string(req.Body))
+			return "data: {\"choices\":[{\"delta\":{\"content\":\"single checkpoint\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", nil
+		},
+	}
+	transcript := strings.Repeat("engineering discussion line for large context window\n", 4500) // ~238 KB
+	got, err := NewDefaultEngine(client).Summarize(context.Background(), "openai", "gpt-4.1-mini", transcript)
+	if err != nil || got != "single checkpoint" {
+		t.Fatalf("Summarize failed: got=%q err=%v", got, err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 400K model to summarize 238KB transcript in 1 call, got %d", calls)
+	}
+	if strings.Contains(seenBodies[0], `"reasoning_effort"`) {
+		t.Fatalf("non-reasoning economy model must not receive reasoning_effort in summary call: %s", seenBodies[0])
+	}
+}
+
+func TestPrepareSummaryMessagesCondensesEarlierComputerObservations(t *testing.T) {
+	oldAX := `{"app":{"name":"Safari"},"windowID":"w1","elements":[` + strings.Repeat(`{"role":"button","name":"Old"},`, 200) + `{"role":"button","name":"End"}]}`
+	latestAX := `{"app":{"name":"Safari"},"windowID":"w2","elements":[{"role":"button","name":"LATEST_OBS_KEEP"}]}`
+	msgs := []Message{
+		{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: "c1", Name: "hoxi_computer", Input: json.RawMessage(`{"action":"state"}`)}}},
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: "c1", Text: oldAX}}},
+		{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: "c2", Name: "hoxi_computer", Input: json.RawMessage(`{"action":"state"}`)}}},
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: "c2", Text: latestAX}}},
+	}
+	projected := prepareSummaryMessages(msgs, t.TempDir())
+	if !strings.Contains(projected[1].Content[0].Text, "[tool output pruned:") {
+		t.Fatalf("expected earlier hoxi_computer observation to be condensed, got len=%d", len(projected[1].Content[0].Text))
+	}
+	if !strings.Contains(projected[3].Content[0].Text, "LATEST_OBS_KEEP") {
+		t.Fatalf("latest hoxi_computer observation must remain intact: %s", projected[3].Content[0].Text)
+	}
+}
+
+func TestPruneStaleToolScreenshotsDoesNotDropParallelReadMedia(t *testing.T) {
+	var msgs []Message
+	for i := 0; i < 6; i++ {
+		imgID := fmt.Sprintf("img_%d", i)
+		readID := fmt.Sprintf("read_%d", i)
+		msgs = append(msgs,
+			Message{Role: RoleAssistant, Content: []ContentBlock{
+				{Type: ContentToolUse, ID: imgID, Name: "hoxi_image"},
+				{Type: ContentToolUse, ID: readID, Name: "read"},
+			}},
+			Message{Role: RoleUser, Content: []ContentBlock{
+				{Type: ContentToolResult, ToolUseID: imgID, Text: "generated"},
+				{Type: ContentToolResult, ToolUseID: readID, Text: "read ok"},
+				{Type: ContentMedia, MimeType: "image/png", Filename: "diagram.png", Data: "AQ=="},
+			}},
+		)
+	}
+	out := pruneStaleToolScreenshots(msgs)
+	if out[1].Content[2].Type != ContentMedia {
+		t.Fatalf("parallel read media must not be misclassified as generated image and pruned: %+v", out[1].Content[2])
+	}
+}
