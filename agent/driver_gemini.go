@@ -6,10 +6,134 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
+
+func isVertexOrLegacyV1GeminiURL(rawURL string) bool {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "aiplatform.googleapis.com" || strings.HasSuffix(host, "-aiplatform.googleapis.com") {
+		return true
+	}
+	p := strings.TrimRight(strings.ToLower(u.Path), "/")
+	return p == "/v1" || strings.HasSuffix(p, "/v1") || strings.Contains(p, "/v1/models")
+}
+
+func shouldEchoGeminiCallID(callID string) bool {
+	id := strings.TrimSpace(callID)
+	if id == "" {
+		return false
+	}
+	return !strings.HasPrefix(id, "call_gem_") &&
+		!strings.HasPrefix(id, "call_oai_") &&
+		!strings.HasPrefix(id, "toolu_")
+}
+
+func isEmptyGeminiObjectSchema(schema map[string]any) bool {
+	if len(schema) == 0 {
+		return true
+	}
+	typ, _ := schema["type"].(string)
+	if !strings.EqualFold(strings.TrimSpace(typ), "object") {
+		return false
+	}
+	props, _ := schema["properties"].(map[string]any)
+	return len(props) == 0
+}
+
+func schemaHasFreeformObject(node any, isRoot bool) bool {
+	m, ok := node.(map[string]any)
+	if !ok || len(m) == 0 {
+		return false
+	}
+	if !isRoot {
+		typ, _ := m["type"].(string)
+		if strings.EqualFold(strings.TrimSpace(typ), "object") {
+			props, _ := m["properties"].(map[string]any)
+			if len(props) == 0 {
+				return true
+			}
+		}
+	}
+	if props, ok := m["properties"].(map[string]any); ok {
+		for _, v := range props {
+			if schemaHasFreeformObject(v, false) {
+				return true
+			}
+		}
+	}
+	if items, ok := m["items"]; ok && schemaHasFreeformObject(items, false) {
+		return true
+	}
+	for _, comb := range []string{"anyOf", "oneOf", "allOf"} {
+		if arr, ok := m[comb].([]any); ok {
+			for _, v := range arr {
+				if schemaHasFreeformObject(v, false) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeGeminiParametersSchema(node any) any {
+	switch v := node.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			switch k {
+			case "additionalProperties", "$schema", "$id", "default":
+				continue
+			case "properties":
+				if props, ok := val.(map[string]any); ok {
+					cleanProps := make(map[string]any, len(props))
+					for pk, pv := range props {
+						cleanProps[pk] = sanitizeGeminiParametersSchema(pv)
+					}
+					out[k] = cleanProps
+					continue
+				}
+			}
+			out[k] = sanitizeGeminiParametersSchema(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = sanitizeGeminiParametersSchema(item)
+		}
+		return out
+	default:
+		return node
+	}
+}
+
+func buildGeminiFunctionDeclaration(t ToolSpec) map[string]any {
+	decl := map[string]any{
+		"name":        t.Name,
+		"description": t.Description,
+	}
+	if isEmptyGeminiObjectSchema(t.Parameters) {
+		return decl
+	}
+	if t.Name == "call_host_tool" || schemaHasFreeformObject(t.Parameters, true) {
+		decl["parametersJsonSchema"] = t.Parameters
+		return decl
+	}
+	decl["parameters"] = sanitizeGeminiParametersSchema(t.Parameters)
+	return decl
+}
 
 type geminiDriver struct{}
 
@@ -24,9 +148,11 @@ func (d *geminiDriver) SystemPromptPatch() string {
 func (d *geminiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, error) {
 	thinking, hasThinkingConfig := reasoningVariant(req)["thinkingConfig"].(map[string]any)
 	useSyntheticSig := geminiNeedsThoughtSignatureFallback(req.Target, hasThinkingConfig)
+	allowCallIDs := !isVertexOrLegacyV1GeminiURL(req.Target.BaseURL)
 	hardened := hardenMessagesForRequest(req.Messages, true)
 
 	toolNames := make(map[string]string)
+	echoedCallIDs := make(map[string]bool)
 	contents := make([]map[string]any, 0, len(hardened))
 	for _, m := range hardened {
 		if m.Role == RoleSystem {
@@ -67,8 +193,13 @@ func (d *geminiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, er
 				if len(b.Input) > 0 {
 					_ = json.Unmarshal(b.Input, &args)
 				}
+				fcObj := map[string]any{"name": b.Name, "args": args}
+				if allowCallIDs && shouldEchoGeminiCallID(b.ID) {
+					fcObj["id"] = b.ID
+					echoedCallIDs[b.ID] = true
+				}
 				fcPart := map[string]any{
-					"functionCall": map[string]any{"name": b.Name, "args": args},
+					"functionCall": fcObj,
 				}
 				if b.Signature != "" {
 					fcPart["thoughtSignature"] = b.Signature
@@ -82,11 +213,15 @@ func (d *geminiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, er
 				if name == "" {
 					name = "tool"
 				}
+				frObj := map[string]any{
+					"name":     name,
+					"response": map[string]any{"output": b.Text, "isError": b.IsError},
+				}
+				if echoedCallIDs[b.ToolUseID] {
+					frObj["id"] = b.ToolUseID
+				}
 				parts = append(parts, map[string]any{
-					"functionResponse": map[string]any{
-						"name":     name,
-						"response": map[string]any{"output": b.Text, "isError": b.IsError},
-					},
+					"functionResponse": frObj,
 				})
 			}
 		}
@@ -117,11 +252,7 @@ func (d *geminiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, er
 	if len(req.Tools) > 0 {
 		decls := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			key := "parameters"
-			if t.Name == "call_host_tool" {
-				key = "parametersJsonSchema"
-			}
-			decls = append(decls, map[string]any{"name": t.Name, "description": t.Description, key: t.Parameters})
+			decls = append(decls, buildGeminiFunctionDeclaration(t))
 		}
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
@@ -195,10 +326,15 @@ func (d *geminiDriver) ParseSSE(ctx context.Context, body io.Reader, emit func(S
 					if len(argsRaw) == 0 || string(argsRaw) == "null" {
 						argsRaw = []byte("{}")
 					}
+					callID, _ := fc["id"].(string)
+					callID = strings.TrimSpace(callID)
+					if callID == "" {
+						callID = "call_gem_" + rand.Text()
+					}
 					emit(StreamEvent{
 						Kind: EventToolCallReady,
 						ToolCall: &ToolCall{
-							ID:        "call_gem_" + rand.Text(),
+							ID:        callID,
 							Name:      name,
 							Input:     argsRaw,
 							Signature: sig,

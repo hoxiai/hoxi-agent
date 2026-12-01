@@ -170,10 +170,15 @@ func (t *bashTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			return promotedToolOutputWithReason(cmdStr, promotedErr.Status, promotedErr.Reason), nil
 		}
 		if err != nil || code != 0 {
+			var meta map[string]any
+			if code != 0 {
+				meta = map[string]any{"exitCode": code}
+			}
 			return ToolOutput{
-				Title:   cmdStr,
-				Output:  fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
-				IsError: true,
+				Title:    cmdStr,
+				Output:   fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
+				IsError:  true,
+				Metadata: meta,
 			}, fmt.Errorf("exit code %d", code)
 		}
 		return ToolOutput{Title: cmdStr, Output: out}, nil
@@ -185,10 +190,15 @@ func (t *bashTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			return promotedToolOutputWithReason(cmdStr, promotedErr.Status, promotedErr.Reason), nil
 		}
 		if err != nil || code != 0 {
+			var meta map[string]any
+			if code != 0 {
+				meta = map[string]any{"exitCode": code}
+			}
 			return ToolOutput{
-				Title:   cmdStr,
-				Output:  fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
-				IsError: true,
+				Title:    cmdStr,
+				Output:   fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
+				IsError:  true,
+				Metadata: meta,
 			}, fmt.Errorf("exit code %d", code)
 		}
 		return ToolOutput{Title: cmdStr, Output: out}, nil

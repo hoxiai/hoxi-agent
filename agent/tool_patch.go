@@ -636,10 +636,10 @@ func parseEnvelopePatch(lines []string) ([]patchFileOp, error) {
 				if cur.eof {
 					return nil, fmt.Errorf("%s: content after end-of-file marker", p)
 				}
-				if rawLine == "@@" || strings.HasPrefix(rawLine, "@@ ") {
+				if anchor, hasAnchor, isHeader := parseEnvelopeHunkHeader(rawLine); isHeader {
 					flushHunk()
-					if strings.HasPrefix(rawLine, "@@ ") {
-						cur.anchors = append(cur.anchors, rawLine[3:])
+					if hasAnchor {
+						cur.anchors = append(cur.anchors, anchor)
 					}
 					i++
 					continue
@@ -666,91 +666,4 @@ func parseEnvelopePatch(lines []string) ([]patchFileOp, error) {
 		}
 	}
 	return ops, nil
-}
-
-func applyPatchHunks(src string, hunks []envelopeHunk) (string, error) {
-	lines := strings.Split(strings.TrimSuffix(src, "\n"), "\n")
-	if src == "" {
-		lines = nil
-	}
-	var out []string
-	cursor := 0
-	for n, h := range hunks {
-		start := cursor
-		for _, anchor := range h.anchors {
-			pos, err := matchEnvelopeLines(lines, []string{anchor}, start, false, start > cursor)
-			if err != nil {
-				return "", fmt.Errorf("hunk %d anchor %q: %w", n+1, anchor, err)
-			}
-			start = pos + 1
-		}
-		var old []string
-		for _, line := range h.lines {
-			if line.prefix != '+' {
-				old = append(old, line.text)
-			}
-		}
-		pos := start
-		if len(old) > 0 {
-			matched, err := matchEnvelopeLines(lines, old, start, h.eof, len(h.anchors) > 0)
-			if err != nil {
-				return "", fmt.Errorf("hunk %d (%q): %w", n+1, old[0], err)
-			}
-			pos = matched
-		} else if len(h.anchors) == 0 || h.eof {
-			pos = len(lines)
-		}
-		out = append(out, lines[cursor:pos]...)
-		cursor = pos
-		for _, line := range h.lines {
-			switch line.prefix {
-			case ' ':
-				out = append(out, lines[cursor])
-				cursor++
-			case '-':
-				cursor++
-			case '+':
-				out = append(out, line.text)
-			}
-		}
-	}
-	out = append(out, lines[cursor:]...)
-	result := strings.Join(out, "\n")
-	if len(out) > 0 && strings.HasSuffix(src, "\n") {
-		result += "\n"
-	}
-	return result, nil
-}
-
-// Prefer exact evidence. A weaker whitespace match must also be unique.
-func matchEnvelopeLines(lines, pattern []string, start int, eof, anchored bool) (int, error) {
-	last := len(lines) - len(pattern)
-	if eof && last >= start {
-		start = last
-	}
-	for _, normalize := range []func(string) string{func(s string) string { return s }, func(s string) string { return strings.TrimRight(s, " \t") }, strings.TrimSpace} {
-		found := -1
-		for i := start; i <= last; i++ {
-			equal := true
-			for j, s := range pattern {
-				if normalize(lines[i+j]) != normalize(s) {
-					equal = false
-					break
-				}
-			}
-			if equal {
-				if anchored && i == start {
-					return i, nil
-				}
-				if found >= 0 {
-					return -1, fmt.Errorf("ambiguous match; add context lines")
-				}
-				found = i
-			}
-		}
-		if found >= 0 {
-			return found, nil
-		}
-	}
-	return -1, fmt.Errorf("did not match file contents")
 }

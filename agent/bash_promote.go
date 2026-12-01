@@ -292,10 +292,16 @@ func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr stri
 			wErr := waitErr
 			stateMu.Unlock()
 			if wErr != nil {
+				var meta map[string]any
+				var exitErr *exec.ExitError
+				if errors.As(wErr, &exitErr) && exitErr.ExitCode() != 0 {
+					meta = map[string]any{"exitCode": exitErr.ExitCode()}
+				}
 				return ToolOutput{
-					Title:   cmdStr,
-					Output:  strings.TrimSpace(out + "\n" + wErr.Error()),
-					IsError: true,
+					Title:    cmdStr,
+					Output:   strings.TrimSpace(out + "\n" + wErr.Error()),
+					IsError:  true,
+					Metadata: meta,
 				}, wErr
 			}
 			return ToolOutput{Title: cmdStr, Output: out}, nil

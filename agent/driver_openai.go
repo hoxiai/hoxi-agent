@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,6 +124,56 @@ func supportsClaudeChatCacheControl(target llm.StreamTarget) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(target.ModelID)), "claude")
 }
 
+func isOfficialGoogleOpenAIHost(target llm.StreamTarget) bool {
+	raw := strings.TrimSpace(target.BaseURL)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "generativelanguage.googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
+}
+
+func isGeminiOpenAICompatTarget(target llm.StreamTarget) bool {
+	lower := strings.ToLower(strings.TrimSpace(target.ModelID))
+	if strings.Contains(lower, "gemini") {
+		return true
+	}
+	return isOfficialGoogleOpenAIHost(target)
+}
+
+func extractOpenAIToolThoughtSignature(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	if extra, ok := m["extra_content"].(map[string]any); ok {
+		if g, ok := extra["google"].(map[string]any); ok {
+			if sig, _ := g["thought_signature"].(string); strings.TrimSpace(sig) != "" {
+				return strings.TrimSpace(sig)
+			}
+			if sig, _ := g["thoughtSignature"].(string); strings.TrimSpace(sig) != "" {
+				return strings.TrimSpace(sig)
+			}
+		}
+		if sig, _ := extra["thought_signature"].(string); strings.TrimSpace(sig) != "" {
+			return strings.TrimSpace(sig)
+		}
+		if sig, _ := extra["thoughtSignature"].(string); strings.TrimSpace(sig) != "" {
+			return strings.TrimSpace(sig)
+		}
+	}
+	if sig, _ := m["thought_signature"].(string); strings.TrimSpace(sig) != "" {
+		return strings.TrimSpace(sig)
+	}
+	if sig, _ := m["thoughtSignature"].(string); strings.TrimSpace(sig) != "" {
+		return strings.TrimSpace(sig)
+	}
+	return ""
+}
+
 func requiresToolReasoningField(target llm.StreamTarget, msgs []Message) bool {
 	for _, m := range msgs {
 		if m.Role != RoleAssistant {
@@ -154,7 +205,10 @@ func assistantMediaSummaryText(b ContentBlock) string {
 
 func (d *openaiDriver) buildChatCompletionsRequest(req ModelRequest) (llm.StreamHTTPRequest, error) {
 	hardened := hardenMessagesForRequest(req.Messages, false)
-	allowReasoningContent := !isStrictOpenAIChatHost(req.Target) && !isOpenAIChatModel(req.Target.ModelID)
+	allowReasoningContent := !isStrictOpenAIChatHost(req.Target) && !isOpenAIChatModel(req.Target.ModelID) && !isOfficialGoogleOpenAIHost(req.Target)
+	allowGeminiThoughtSig := isGeminiOpenAICompatTarget(req.Target) ||
+		(!isStrictOpenAIChatHost(req.Target) && !isOpenAIChatModel(req.Target.ModelID) && !isStrictNonOpenAIChatHost(req.Target))
+	useGeminiThoughtSigFallback := isGeminiOpenAICompatTarget(req.Target) && geminiNeedsThoughtSignatureFallback(req.Target, false)
 	activeTurnStart := lastPlainUserMessageIndex(hardened)
 	activeMsgs := hardened
 	if activeTurnStart >= 0 && activeTurnStart < len(hardened) {
@@ -222,10 +276,24 @@ func (d *openaiDriver) buildChatCompletionsRequest(req ModelRequest) (llm.Stream
 				if args == "" {
 					args = "{}"
 				}
-				toolCalls = append(toolCalls, map[string]any{
+				tc := map[string]any{
 					"id": b.ID, "type": "function",
 					"function": map[string]any{"name": b.Name, "arguments": args},
-				})
+				}
+				if allowGeminiThoughtSig {
+					sig := strings.TrimSpace(b.Signature)
+					if sig == "" && len(toolCalls) == 0 && useGeminiThoughtSigFallback {
+						sig = geminiSyntheticThoughtSignature
+					}
+					if sig != "" {
+						tc["extra_content"] = map[string]any{
+							"google": map[string]any{
+								"thought_signature": sig,
+							},
+						}
+					}
+				}
+				toolCalls = append(toolCalls, tc)
 			case ContentToolResult:
 				toolResults = append(toolResults, map[string]any{
 					"role": "tool", "tool_call_id": b.ToolUseID, "content": b.Text,
@@ -323,11 +391,15 @@ func isPostTerminalDisconnectError(err error) bool {
 
 func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEvent)) error {
 	type tcAcc struct {
-		id   string
-		name string
-		args strings.Builder
+		index     int
+		id        string
+		name      string
+		signature string
+		args      strings.Builder
 	}
-	calls := make(map[int]*tcAcc)
+	var orderedCalls []*tcAcc
+	activeByIndex := make(map[int]*tcAcc)
+	allHaveExplicitIndex := true
 	var finishReason string
 	var sawDone bool
 	var usage *TokenUsage
@@ -426,31 +498,59 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 			}
 		}
 		if tcs, ok := delta["tool_calls"].([]any); ok {
-			for _, rawTC := range tcs {
+			deltaSig := extractOpenAIToolThoughtSignature(delta)
+			for pos, rawTC := range tcs {
 				tc, _ := rawTC.(map[string]any)
 				if tc == nil {
 					continue
 				}
-				idx := intFromAny(tc["index"])
-				acc := calls[idx]
-				if acc == nil {
-					acc = &tcAcc{}
-					calls[idx] = acc
+				idx := pos
+				if rawIdx, hasIdx := tc["index"]; hasIdx && rawIdx != nil {
+					idx = intFromAny(rawIdx)
+				} else {
+					allHaveExplicitIndex = false
 				}
-				if id, _ := tc["id"].(string); id != "" {
+				id, _ := tc["id"].(string)
+				id = strings.TrimSpace(id)
+				var name, args string
+				if fn, ok := tc["function"].(map[string]any); ok {
+					name, _ = fn["name"].(string)
+					args, _ = fn["arguments"].(string)
+				}
+				acc := activeByIndex[idx]
+				if acc != nil {
+					split := false
+					if id != "" && acc.id != "" && id != acc.id {
+						split = true
+					} else if name != "" && acc.name != "" && acc.args.Len() > 0 && json.Valid([]byte(acc.args.String())) && (args != "" || name != acc.name) {
+						split = true
+					}
+					if split {
+						acc = nil
+					}
+				}
+				if acc == nil {
+					acc = &tcAcc{index: idx}
+					activeByIndex[idx] = acc
+					orderedCalls = append(orderedCalls, acc)
+				}
+				if id != "" {
 					acc.id = id
 				}
-				if fn, ok := tc["function"].(map[string]any); ok {
-					if name, _ := fn["name"].(string); name != "" {
-						if acc.name == "" {
-							acc.name = name
-						} else if name != acc.name {
-							acc.name += name
-						}
+				if sig := extractOpenAIToolThoughtSignature(tc); sig != "" {
+					acc.signature = sig
+				} else if pos == 0 && deltaSig != "" && acc.signature == "" {
+					acc.signature = deltaSig
+				}
+				if name != "" {
+					if acc.name == "" {
+						acc.name = name
+					} else if name != acc.name {
+						acc.name += name
 					}
-					if args, _ := fn["arguments"].(string); args != "" {
-						acc.args.WriteString(args)
-					}
+				}
+				if args != "" {
+					acc.args.WriteString(args)
 				}
 			}
 		}
@@ -472,20 +572,23 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 	}
 
 	truncatedByLength := finishReason == "length"
-	if len(calls) > 0 {
-		indices := make([]int, 0, len(calls))
-		for idx := range calls {
-			indices = append(indices, idx)
+	if len(orderedCalls) > 0 {
+		if allHaveExplicitIndex {
+			sort.SliceStable(orderedCalls, func(i, j int) bool {
+				return orderedCalls[i].index < orderedCalls[j].index
+			})
 		}
-		sort.Ints(indices)
-		for _, idx := range indices {
-			c := calls[idx]
-			if strings.TrimSpace(c.id) == "" || strings.TrimSpace(c.name) == "" {
+		for _, c := range orderedCalls {
+			if strings.TrimSpace(c.name) == "" {
 				if truncatedByLength {
 					emit(StreamEvent{Kind: EventTruncatedTool})
 					continue
 				}
 				return fmt.Errorf("incomplete tool call identity: %w", ErrIncompleteStream)
+			}
+			if truncatedByLength && strings.TrimSpace(c.id) == "" && strings.TrimSpace(c.args.String()) == "" {
+				emit(StreamEvent{Kind: EventTruncatedTool})
+				continue
 			}
 			cleanedArgs, keep, vErr := validateCompletedToolJSON(c.args.String(), truncatedByLength)
 			if vErr != nil {
@@ -495,9 +598,13 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 				emit(StreamEvent{Kind: EventTruncatedTool})
 				continue
 			}
+			callID := strings.TrimSpace(c.id)
+			if callID == "" {
+				callID = "call_oai_" + rand.Text()
+			}
 			emit(StreamEvent{
 				Kind:     EventToolCallReady,
-				ToolCall: &ToolCall{ID: c.id, Name: c.name, Input: cleanedArgs},
+				ToolCall: &ToolCall{ID: callID, Name: c.name, Input: cleanedArgs, Signature: c.signature},
 			})
 		}
 	}
