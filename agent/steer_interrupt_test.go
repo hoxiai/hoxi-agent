@@ -693,3 +693,99 @@ func TestMidStreamSteerDuringThinkingOnlyDiscardsAbortedReasoning(t *testing.T) 
 		t.Fatalf("expected aborted thinking to be excluded from next request")
 	}
 }
+
+func TestForegroundBashDoesNotPromoteWhenSteerRecalledDuringGraceWindow(t *testing.T) {
+	restore := SetBashSteerPromoteGraceForTest(80 * time.Millisecond)
+	defer restore()
+
+	sessID := "ses_bash_recall_grace"
+	defer DeleteSessionBackgroundProcs(sessID)
+
+	q := newNotifySteerQueue()
+	tool := &bashTool{}
+	ws := t.TempDir()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		q.Push("accidental steer")
+		time.Sleep(15 * time.Millisecond)
+		// Recall before the 80ms grace timer elapses.
+		q.Drain()
+	}()
+
+	raw, _ := json.Marshal(map[string]any{
+		"command": "sleep 0.16; printf 'completed-foreground'",
+	})
+	out, err := tool.Execute(context.Background(), ToolContext{
+		SessionID:   sessID,
+		WorktreeDir: ws,
+		Steer:       q,
+	}, raw)
+	if err != nil {
+		t.Fatalf("bash failed: %v", err)
+	}
+	if prom, _ := out.Metadata["promoted"].(bool); prom {
+		t.Fatalf("expected foreground bash NOT to promote after steer recall during grace window, got %+v", out)
+	}
+	if out.Output != "completed-foreground" {
+		t.Fatalf("expected completed-foreground, got %q", out.Output)
+	}
+}
+
+func TestWatchSteerCancelRearmsAfterSpuriousRecallWake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	spurious := make(chan struct{})
+	var mu sync.Mutex
+	var pending bool
+	nextCh := make(chan struct{})
+	first := true
+	src := &rearmSteerStub{
+		hasPending: func() bool { mu.Lock(); defer mu.Unlock(); return pending },
+		notifyCh: func() <-chan struct{} {
+			mu.Lock()
+			defer mu.Unlock()
+			if first {
+				first = false
+				return spurious
+			}
+			return nextCh
+		},
+	}
+
+	triggered, stop := watchSteerCancel(ctx, src, cancel)
+	defer stop()
+
+	// Wake once with HasPending == false (simulating push + immediate recall).
+	close(spurious)
+	time.Sleep(25 * time.Millisecond)
+	if triggered() || ctx.Err() != nil {
+		t.Fatalf("watcher must not cancel when steer was recalled before check")
+	}
+
+	// Now push a real steer; re-armed watcher must cancel immediately.
+	mu.Lock()
+	pending = true
+	close(nextCh)
+	mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("re-armed watcher did not cancel on subsequent steer")
+	}
+	if !triggered() {
+		t.Fatalf("expected triggered() == true after real steer")
+	}
+}
+
+type rearmSteerStub struct {
+	hasPending func() bool
+	notifyCh   func() <-chan struct{}
+}
+
+func (r *rearmSteerStub) Drain() []string          { return nil }
+func (r *rearmSteerStub) HasPending() bool         { return r.hasPending() }
+func (r *rearmSteerStub) NotifyCh() <-chan struct{} { return r.notifyCh() }
+

@@ -113,14 +113,25 @@ func watchSteerCancel(ctx context.Context, src SteerSource, cancel context.Cance
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		select {
-		case <-ch:
-			if hasPendingSteer(src) {
-				fired.Store(true)
-				cancel()
+		for {
+			select {
+			case <-ch:
+				if hasPendingSteer(src) {
+					fired.Store(true)
+					cancel()
+					return
+				}
+				// The pending steer was recalled before cancellation ran;
+				// re-arm so a subsequent steer still interrupts immediately.
+				ch = steerNotifyCh(src)
+				if ch == nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
 			}
-		case <-ctx.Done():
-		case <-done:
 		}
 	}()
 	return fired.Load, func() {

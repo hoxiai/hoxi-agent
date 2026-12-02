@@ -270,8 +270,10 @@ func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr stri
 		}, true
 	}
 
+	var steerWaiter SteerWaitSource
 	var steerNotify <-chan struct{}
 	if waiter, ok := tc.Steer.(SteerWaitSource); ok && waiter != nil {
+		steerWaiter = waiter
 		steerNotify = waiter.NotifyCh()
 	}
 
@@ -308,6 +310,10 @@ func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr stri
 
 		case <-steerNotify:
 			steerNotify = nil
+			if steerWaiter != nil && !steerWaiter.HasPending() {
+				steerNotify = steerWaiter.NotifyCh()
+				continue
+			}
 			grace := currentSteerPromoteGrace()
 			if grace <= 0 {
 				if st, ok := tryPromote(); ok {
@@ -320,6 +326,10 @@ func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr stri
 
 		case <-graceCh:
 			graceCh = nil
+			if steerWaiter != nil && !steerWaiter.HasPending() {
+				steerNotify = steerWaiter.NotifyCh()
+				continue
+			}
 			if st, ok := tryPromote(); ok {
 				return promotedToolOutput(cmdStr, st), nil
 			}
