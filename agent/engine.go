@@ -482,17 +482,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			}
 			openStarted := time.Now()
 			stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
-			steerFired, stopSteerWatch := watchSteerCancel(stepStreamCtx, watchSteer, cancelStepStream)
 			resp, openErr := e.stream.OpenStream(stepStreamCtx, httpReq)
 			headerLatency := time.Since(openStarted)
 			if openErr != nil {
-				stopSteerWatch()
 				cancelStepStream()
-				if ctx.Err() == nil && (steerFired() || hasPendingSteer(watchSteer)) {
-					interruptedBySteer = true
-					stepErr = nil
-					break
-				}
 				if target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, openErr) {
 					target.Protocol = llm.ProtocolOpenAI
 					target.FallbackOpenAI = false
@@ -574,15 +567,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				emit(evt)
 			})
 			_ = resp.Body.Close()
-			stopSteerWatch()
 			cancelStepStream()
 			if parseErr == nil {
 				e.reportStreamOutcome(ctx, target, headerLatency, nil)
-				stepErr = nil
-				break
-			}
-			if ctx.Err() == nil && (steerFired() || hasPendingSteer(watchSteer)) {
-				interruptedBySteer = true
 				stepErr = nil
 				break
 			}
@@ -647,6 +634,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 						postThinkingRetries++
 					}
 					discardAbortedThinkingParts(step, streamed.emittedThinkPartIDs, emit)
+					streamed.emittedThinkPartIDs = nil
 					if llm.IsHTTP2ProtocolError(parseErr) {
 						httpReq.ForceHTTP1 = true
 					}
@@ -774,6 +762,11 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			}
 		}
 		msgs = append(msgs, Message{Role: RoleUser, Content: resultBlocks})
+		if req.SubtaskDepth > 0 && hasPendingSteer(req.yieldOnParentSteer) {
+			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
+			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
+			return nil
+		}
 		if promoteToBuild {
 			e.promoteTurnModeToBuild(steerState)
 		}

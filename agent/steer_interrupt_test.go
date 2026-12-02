@@ -15,13 +15,13 @@ import (
 )
 
 type notifySteerQueue struct {
-	mu      sync.Mutex
-	items   []string
-	mode    string
-	prov    string
-	model   string
-	effort  string
-	notify  chan struct{}
+	mu     sync.Mutex
+	items  []string
+	mode   string
+	prov   string
+	model  string
+	effort string
+	notify chan struct{}
 }
 
 func newNotifySteerQueue() *notifySteerQueue {
@@ -83,34 +83,60 @@ func (q *notifySteerQueue) TakeSteerConfig() (mode, providerID, modelID, effort 
 	return mode, providerID, modelID, effort
 }
 
-type blockingSSEReader struct {
-	ctx       context.Context
-	chunks    []string
-	idx       int
-	onChunked func()
-	fired     bool
+type pacedSSEReader struct {
+	ctx          context.Context
+	beforeChunks []string
+	afterChunks  []string
+	holdAfter    time.Duration
+	onMidStream  func()
+	phase        int
+	idx          int
+	cancelledMid bool
 }
 
-func (r *blockingSSEReader) Read(p []byte) (int, error) {
-	if r.idx < len(r.chunks) {
-		n := copy(p, r.chunks[r.idx])
-		r.chunks[r.idx] = r.chunks[r.idx][n:]
-		if len(r.chunks[r.idx]) == 0 {
-			r.idx++
-		}
-		if r.idx == len(r.chunks) && !r.fired {
-			r.fired = true
-			if r.onChunked != nil {
-				go r.onChunked()
+func (r *pacedSSEReader) Read(p []byte) (int, error) {
+	for {
+		if r.phase == 0 {
+			if r.idx < len(r.beforeChunks) {
+				n := copy(p, r.beforeChunks[r.idx])
+				r.beforeChunks[r.idx] = r.beforeChunks[r.idx][n:]
+				if len(r.beforeChunks[r.idx]) == 0 {
+					r.idx++
+				}
+				return n, nil
 			}
+			if r.onMidStream != nil {
+				r.onMidStream()
+			}
+			if r.holdAfter > 0 {
+				timer := time.NewTimer(r.holdAfter)
+				select {
+				case <-r.ctx.Done():
+					timer.Stop()
+					r.cancelledMid = true
+					return 0, r.ctx.Err()
+				case <-timer.C:
+				}
+			}
+			r.phase = 1
+			r.idx = 0
 		}
-		return n, nil
+		if r.phase == 1 {
+			if r.idx < len(r.afterChunks) {
+				n := copy(p, r.afterChunks[r.idx])
+				r.afterChunks[r.idx] = r.afterChunks[r.idx][n:]
+				if len(r.afterChunks[r.idx]) == 0 {
+					r.idx++
+				}
+				return n, nil
+			}
+			r.phase = 2
+		}
+		return 0, io.EOF
 	}
-	<-r.ctx.Done()
-	return 0, r.ctx.Err()
 }
 
-func (r *blockingSSEReader) Close() error { return nil }
+func (r *pacedSSEReader) Close() error { return nil }
 
 type scriptedStreamClient struct {
 	mu       sync.Mutex
@@ -144,22 +170,28 @@ func (s *scriptedStreamClient) OpenStream(ctx context.Context, req llm.StreamHTT
 	return s.handler(ctx, idx, req)
 }
 
-func TestMidStreamSteerInterruptsStreamingAndPreservesPartialText(t *testing.T) {
+func TestMidStreamSteerCompletesStepCleanlyAndDrainsAtBoundary(t *testing.T) {
 	q := newNotifySteerQueue()
+	var step1Reader *pacedSSEReader
 	sc := &scriptedStreamClient{
 		handler: func(ctx context.Context, idx int, req llm.StreamHTTPRequest) (*http.Response, error) {
 			if idx == 0 {
-				body := &blockingSSEReader{
+				step1Reader = &pacedSSEReader{
 					ctx: ctx,
-					chunks: []string{
-						"data: {\"choices\":[{\"delta\":{\"content\":\"Partial draft \"}}]}\n\n",
+					beforeChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"content\":\"Complete draft \"}}]}\n\n",
 					},
-					onChunked: func() {
-						time.Sleep(15 * time.Millisecond)
+					holdAfter: 30 * time.Millisecond,
+					onMidStream: func() {
 						q.Push("Actually do X instead")
 					},
+					afterChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"content\":\"finished cleanly.\"}}]}\n\n",
+						"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+						"data: [DONE]\n\n",
+					},
 				}
-				return &http.Response{StatusCode: 200, Body: body}, nil
+				return &http.Response{StatusCode: 200, Body: step1Reader}, nil
 			}
 			return &http.Response{
 				StatusCode: 200,
@@ -171,7 +203,6 @@ func TestMidStreamSteerInterruptsStreamingAndPreservesPartialText(t *testing.T) 
 	eng := NewDefaultEngine(sc)
 	var finalText string
 	var finalMsgs []Message
-	start := time.Now()
 	err := eng.RunTurn(context.Background(), TurnRequest{
 		SessionID:       "ses_mid_stream",
 		WorktreeDir:     t.TempDir(),
@@ -190,8 +221,8 @@ func TestMidStreamSteerInterruptsStreamingAndPreservesPartialText(t *testing.T) 
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("expected fast mid-stream interrupt, took %v", elapsed)
+	if step1Reader == nil || step1Reader.cancelledMid {
+		t.Fatalf("expected active LLM stream to complete cleanly instead of cancelling mid-flight")
 	}
 	if finalText != "Done with X." {
 		t.Fatalf("expected final text 'Done with X.', got %q", finalText)
@@ -199,10 +230,10 @@ func TestMidStreamSteerInterruptsStreamingAndPreservesPartialText(t *testing.T) 
 	if sc.calls != 2 {
 		t.Fatalf("expected 2 LLM calls, got %d", sc.calls)
 	}
-	// Verify second request contains both partial assistant text and steer message.
+	// Verify second request preserves the complete assistant step and drained steer message.
 	secondReqBody := string(sc.requests[1].Body)
-	if !strings.Contains(secondReqBody, "Partial draft") {
-		t.Fatalf("expected second request to include preserved partial assistant text, got:\n%s", secondReqBody)
+	if !strings.Contains(secondReqBody, "Complete draft finished cleanly.") {
+		t.Fatalf("expected second request to include completed assistant text, got:\n%s", secondReqBody)
 	}
 	if !strings.Contains(secondReqBody, "Actually do X instead") {
 		t.Fatalf("expected second request to include user steer, got:\n%s", secondReqBody)
@@ -212,36 +243,56 @@ func TestMidStreamSteerInterruptsStreamingAndPreservesPartialText(t *testing.T) 
 	}
 }
 
-func TestOpenStreamTTFBSteerInterruptsImmediately(t *testing.T) {
+func TestMidStreamSteerDuringToolStepSkipsUnstartedToolsAtBoundary(t *testing.T) {
 	q := newNotifySteerQueue()
+	var step1Reader *pacedSSEReader
 	sc := &scriptedStreamClient{
 		handler: func(ctx context.Context, idx int, _ llm.StreamHTTPRequest) (*http.Response, error) {
 			if idx == 0 {
-				go func() {
-					time.Sleep(20 * time.Millisecond)
-					q.Push("Pivot right now")
-				}()
-				<-ctx.Done()
-				return nil, ctx.Err()
+				step1Reader = &pacedSSEReader{
+					ctx: ctx,
+					beforeChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo should-not-run\\\"}\"}}]}}]}\n\n",
+					},
+					holdAfter: 25 * time.Millisecond,
+					onMidStream: func() {
+						q.Push("Pivot before touching disk")
+					},
+					afterChunks: []string{
+						"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+						"data: [DONE]\n\n",
+					},
+				}
+				return &http.Response{StatusCode: 200, Body: step1Reader}, nil
 			}
 			return &http.Response{
 				StatusCode: 200,
-				Body:       io.NopCloser(strings.NewReader(sseTextChunk("Pivoted!"))),
+				Body:       io.NopCloser(strings.NewReader(sseTextChunk("Pivoted cleanly!"))),
 			}, nil
 		},
 	}
 
+	var ranCmds []string
+	var skippedEvt *EngineEvent
 	eng := NewDefaultEngine(sc)
 	var finalText string
 	err := eng.RunTurn(context.Background(), TurnRequest{
-		SessionID:   "ses_ttfb_steer",
+		SessionID:   "ses_tool_step_steer",
 		WorktreeDir: t.TempDir(),
 		Mode:        "build",
 		ProviderID:  "openai",
 		ModelID:     "gpt-5",
 		Steer:       q,
-		UserPrompt:  "Initial request",
+		UserPrompt:  "Run a shell command",
+		CommandRunner: func(_ context.Context, _ string, cmd string) (string, int, error) {
+			ranCmds = append(ranCmds, cmd)
+			return "ran", 0, nil
+		},
 		Sink: EventSinkFunc(func(evt EngineEvent) {
+			if evt.Kind == EngineToolError && evt.CallID == "call_s1" {
+				cp := evt
+				skippedEvt = &cp
+			}
 			if evt.Kind == EngineTextEnd {
 				finalText = evt.Text
 			}
@@ -250,8 +301,20 @@ func TestOpenStreamTTFBSteerInterruptsImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if finalText != "Pivoted!" {
-		t.Fatalf("expected 'Pivoted!', got %q", finalText)
+	if step1Reader == nil || step1Reader.cancelledMid {
+		t.Fatalf("expected active tool-call stream to complete cleanly before skipping tools")
+	}
+	if len(ranCmds) != 0 {
+		t.Fatalf("expected unstarted bash tool to be skipped on pending steer, ran %v", ranCmds)
+	}
+	if skippedEvt == nil {
+		t.Fatalf("expected EngineToolError for skipped call_s1")
+	}
+	if skipped, _ := skippedEvt.Metadata["skippedBySteer"].(bool); !skipped {
+		t.Fatalf("expected skippedBySteer=true, got %+v", skippedEvt.Metadata)
+	}
+	if finalText != "Pivoted cleanly!" {
+		t.Fatalf("expected 'Pivoted cleanly!', got %q", finalText)
 	}
 	if sc.calls != 2 {
 		t.Fatalf("expected 2 LLM calls, got %d", sc.calls)
@@ -440,8 +503,9 @@ func TestWebfetchCancelsMidFlightOnSteer(t *testing.T) {
 	}
 }
 
-func TestExploreSubtaskYieldsMidStreamOnParentSteer(t *testing.T) {
+func TestExploreSubtaskYieldsAtStepBoundaryOnParentSteer(t *testing.T) {
 	q := newNotifySteerQueue()
+	var childReader *pacedSSEReader
 	sc := &scriptedStreamClient{
 		handler: func(ctx context.Context, idx int, _ llm.StreamHTTPRequest) (*http.Response, error) {
 			switch idx {
@@ -455,18 +519,24 @@ func TestExploreSubtaskYieldsMidStreamOnParentSteer(t *testing.T) {
 					}))),
 				}, nil
 			case 1:
-				// Child explore subagent blocks mid-stream on step 1; parent receives steer.
-				body := &blockingSSEReader{
+				// Child explore subagent emits a tool call while parent receives steer;
+				// child must finish its active LLM step cleanly, skip the unstarted tool,
+				// and yield at the step boundary instead of continuing to step 2.
+				childReader = &pacedSSEReader{
 					ctx: ctx,
-					chunks: []string{
-						"data: {\"choices\":[{\"delta\":{\"content\":\"Exploring...\"}}]}\n\n",
+					beforeChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_child_glob\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}}]}}]}\n\n",
 					},
-					onChunked: func() {
-						time.Sleep(20 * time.Millisecond)
+					holdAfter: 25 * time.Millisecond,
+					onMidStream: func() {
 						q.Push("Actually stop exploring and answer directly")
 					},
+					afterChunks: []string{
+						"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+						"data: [DONE]\n\n",
+					},
 				}
-				return &http.Response{StatusCode: 200, Body: body}, nil
+				return &http.Response{StatusCode: 200, Body: childReader}, nil
 			default:
 				return &http.Response{
 					StatusCode: 200,
@@ -496,8 +566,11 @@ func TestExploreSubtaskYieldsMidStreamOnParentSteer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
+	if childReader == nil || childReader.cancelledMid {
+		t.Fatalf("expected child subagent active stream to finish cleanly before yielding")
+	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("expected explore subtask to yield quickly on parent steer, took %v", elapsed)
+		t.Fatalf("expected explore subtask to yield promptly at step boundary, took %v", elapsed)
 	}
 	if !strings.Contains(subToolResult, subtaskYieldNotice) {
 		t.Fatalf("expected subtask result to include yield notice, got:\n%s", subToolResult)
@@ -523,14 +596,18 @@ func TestSteerConfigSourceHotSwitchesModeModelAndEffort(t *testing.T) {
 		},
 		handler: func(ctx context.Context, idx int, _ llm.StreamHTTPRequest) (*http.Response, error) {
 			if idx == 0 {
-				body := &blockingSSEReader{
+				body := &pacedSSEReader{
 					ctx: ctx,
-					chunks: []string{
+					beforeChunks: []string{
 						"data: {\"choices\":[{\"delta\":{\"content\":\"Planning...\"}}]}\n\n",
 					},
-					onChunked: func() {
-						time.Sleep(15 * time.Millisecond)
+					holdAfter: 20 * time.Millisecond,
+					onMidStream: func() {
 						q.PushWithConfig("Go ahead and build with model-b", "build", "openai", "model-b", "high")
+					},
+					afterChunks: []string{
+						"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+						"data: [DONE]\n\n",
 					},
 				}
 				return &http.Response{StatusCode: 200, Body: body}, nil
@@ -633,22 +710,28 @@ func TestBashOutputWaitWakesImmediatelyOnSteer(t *testing.T) {
 	}
 }
 
-func TestMidStreamSteerDuringThinkingOnlyDiscardsAbortedReasoning(t *testing.T) {
+func TestMidStreamSteerDuringThinkingPreservesCompletedReasoningAtStepBoundary(t *testing.T) {
 	q := newNotifySteerQueue()
+	var step1Reader *pacedSSEReader
 	sc := &scriptedStreamClient{
 		handler: func(ctx context.Context, idx int, _ llm.StreamHTTPRequest) (*http.Response, error) {
 			if idx == 0 {
-				body := &blockingSSEReader{
+				step1Reader = &pacedSSEReader{
 					ctx: ctx,
-					chunks: []string{
-						"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me ponder deeply...\"}}]}\n\n",
+					beforeChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me ponder carefully.\"}}]}\n\n",
 					},
-					onChunked: func() {
-						time.Sleep(15 * time.Millisecond)
-						q.Push("Skip the long analysis, just give the answer")
+					holdAfter: 25 * time.Millisecond,
+					onMidStream: func() {
+						q.Push("Keep the follow-up concise")
+					},
+					afterChunks: []string{
+						"data: {\"choices\":[{\"delta\":{\"content\":\"Initial conclusion.\"}}]}\n\n",
+						"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+						"data: [DONE]\n\n",
 					},
 				}
-				return &http.Response{StatusCode: 200, Body: body}, nil
+				return &http.Response{StatusCode: 200, Body: step1Reader}, nil
 			}
 			return &http.Response{
 				StatusCode: 200,
@@ -682,110 +765,16 @@ func TestMidStreamSteerDuringThinkingOnlyDiscardsAbortedReasoning(t *testing.T) 
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if !discardedThink {
-		t.Fatalf("expected aborted thinking part to be discarded on thinking-only mid-stream steer")
+	if step1Reader == nil || step1Reader.cancelledMid {
+		t.Fatalf("expected thinking stream to finish cleanly instead of cancelling mid-thought")
+	}
+	if discardedThink {
+		t.Fatalf("expected thinking part NOT to be discarded under step-boundary gentle steer")
 	}
 	if finalText != "Short answer." {
 		t.Fatalf("expected 'Short answer.', got %q", finalText)
 	}
-	// Second request must NOT contain aborted reasoning text.
-	if strings.Contains(string(sc.requests[1].Body), "Let me ponder deeply") {
-		t.Fatalf("expected aborted thinking to be excluded from next request")
+	if sc.calls != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", sc.calls)
 	}
 }
-
-func TestForegroundBashDoesNotPromoteWhenSteerRecalledDuringGraceWindow(t *testing.T) {
-	restore := SetBashSteerPromoteGraceForTest(80 * time.Millisecond)
-	defer restore()
-
-	sessID := "ses_bash_recall_grace"
-	defer DeleteSessionBackgroundProcs(sessID)
-
-	q := newNotifySteerQueue()
-	tool := &bashTool{}
-	ws := t.TempDir()
-
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		q.Push("accidental steer")
-		time.Sleep(15 * time.Millisecond)
-		// Recall before the 80ms grace timer elapses.
-		q.Drain()
-	}()
-
-	raw, _ := json.Marshal(map[string]any{
-		"command": "sleep 0.16; printf 'completed-foreground'",
-	})
-	out, err := tool.Execute(context.Background(), ToolContext{
-		SessionID:   sessID,
-		WorktreeDir: ws,
-		Steer:       q,
-	}, raw)
-	if err != nil {
-		t.Fatalf("bash failed: %v", err)
-	}
-	if prom, _ := out.Metadata["promoted"].(bool); prom {
-		t.Fatalf("expected foreground bash NOT to promote after steer recall during grace window, got %+v", out)
-	}
-	if out.Output != "completed-foreground" {
-		t.Fatalf("expected completed-foreground, got %q", out.Output)
-	}
-}
-
-func TestWatchSteerCancelRearmsAfterSpuriousRecallWake(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	spurious := make(chan struct{})
-	var mu sync.Mutex
-	var pending bool
-	nextCh := make(chan struct{})
-	first := true
-	src := &rearmSteerStub{
-		hasPending: func() bool { mu.Lock(); defer mu.Unlock(); return pending },
-		notifyCh: func() <-chan struct{} {
-			mu.Lock()
-			defer mu.Unlock()
-			if first {
-				first = false
-				return spurious
-			}
-			return nextCh
-		},
-	}
-
-	triggered, stop := watchSteerCancel(ctx, src, cancel)
-	defer stop()
-
-	// Wake once with HasPending == false (simulating push + immediate recall).
-	close(spurious)
-	time.Sleep(25 * time.Millisecond)
-	if triggered() || ctx.Err() != nil {
-		t.Fatalf("watcher must not cancel when steer was recalled before check")
-	}
-
-	// Now push a real steer; re-armed watcher must cancel immediately.
-	mu.Lock()
-	pending = true
-	close(nextCh)
-	mu.Unlock()
-
-	select {
-	case <-ctx.Done():
-	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("re-armed watcher did not cancel on subsequent steer")
-	}
-	if !triggered() {
-		t.Fatalf("expected triggered() == true after real steer")
-	}
-}
-
-type rearmSteerStub struct {
-	hasPending func() bool
-	notifyCh   func() <-chan struct{}
-}
-
-func (r *rearmSteerStub) Drain() []string          { return nil }
-func (r *rearmSteerStub) HasPending() bool         { return r.hasPending() }
-func (r *rearmSteerStub) NotifyCh() <-chan struct{} { return r.notifyCh() }
-

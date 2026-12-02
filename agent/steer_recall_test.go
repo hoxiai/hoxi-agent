@@ -3,9 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,78 +71,41 @@ func TestWaitContextWithPulseOrSteerRearmsAfterSpuriousRecallWake(t *testing.T) 
 	}
 }
 
-type recallBeforeDrainSteer struct {
-	mu       sync.Mutex
-	pending  bool
-	notify   chan struct{}
-	recalled bool
-}
-
-func (s *recallBeforeDrainSteer) TriggerThenRecallOnDrain() {
-	s.mu.Lock()
-	s.pending = true
-	close(s.notify)
-	s.notify = make(chan struct{})
-	s.mu.Unlock()
-}
-
-func (s *recallBeforeDrainSteer) HasPending() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pending
-}
-
-func (s *recallBeforeDrainSteer) NotifyCh() <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.notify
-}
-
-func (s *recallBeforeDrainSteer) Drain() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Simulate the user recalling the steer right after it cancelled step 1's
-	// stream and right before step 2 drains the queue.
-	if s.pending {
-		s.pending = false
-		s.recalled = true
-	}
-	return nil
-}
-
-func TestMidStreamSteerRecalledBeforeDrainAppendsValidUserContinuation(t *testing.T) {
-	steer := &recallBeforeDrainSteer{notify: make(chan struct{})}
+func TestSteerRecalledDuringStreamingLeavesTurnUntouched(t *testing.T) {
+	q := newNotifySteerQueue()
+	var step1Reader *pacedSSEReader
 	sc := &scriptedStreamClient{
 		handler: func(ctx context.Context, idx int, req llm.StreamHTTPRequest) (*http.Response, error) {
-			if idx == 0 {
-				body := &blockingSSEReader{
-					ctx: ctx,
-					chunks: []string{
-						"data: {\"choices\":[{\"delta\":{\"content\":\"Partial draft before cancel\"}}]}\n\n",
-					},
-					onChunked: func() {
-						time.Sleep(15 * time.Millisecond)
-						steer.TriggerThenRecallOnDrain()
-					},
-				}
-				return &http.Response{StatusCode: 200, Body: body}, nil
+			step1Reader = &pacedSSEReader{
+				ctx: ctx,
+				beforeChunks: []string{
+					"data: {\"choices\":[{\"delta\":{\"content\":\"Drafting summary \"}}]}\n\n",
+				},
+				holdAfter: 25 * time.Millisecond,
+				onMidStream: func() {
+					q.Push("Actually never mind")
+					// Recall before the active step completes.
+					q.Drain()
+				},
+				afterChunks: []string{
+					"data: {\"choices\":[{\"delta\":{\"content\":\"completely.\"}}]}\n\n",
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+					"data: [DONE]\n\n",
+				},
 			}
-			return &http.Response{
-				StatusCode: 200,
-				Body:       io.NopCloser(strings.NewReader(sseTextChunk("Continued and finished."))),
-			}, nil
+			return &http.Response{StatusCode: 200, Body: step1Reader}, nil
 		},
 	}
 
 	eng := NewDefaultEngine(sc)
 	var finalText string
 	err := eng.RunTurn(context.Background(), TurnRequest{
-		SessionID:   "ses_recalled_mid_stream",
+		SessionID:   "ses_recalled_during_stream",
 		WorktreeDir: t.TempDir(),
 		Mode:        "build",
 		ProviderID:  "openai",
 		ModelID:     "gpt-5",
-		Steer:       steer,
+		Steer:       q,
 		UserPrompt:  "Write a summary",
 		Sink: EventSinkFunc(func(evt EngineEvent) {
 			if evt.Kind == EngineTextEnd {
@@ -155,27 +116,179 @@ func TestMidStreamSteerRecalledBeforeDrainAppendsValidUserContinuation(t *testin
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if finalText != "Continued and finished." {
-		t.Fatalf("expected final text 'Continued and finished.', got %q", finalText)
+	if step1Reader == nil || step1Reader.cancelledMid {
+		t.Fatalf("expected recalled mid-stream steer not to cancel the active LLM stream")
 	}
-	if sc.calls != 2 {
-		t.Fatalf("expected 2 LLM calls, got %d", sc.calls)
+	if finalText != "Drafting summary completely." {
+		t.Fatalf("expected final text 'Drafting summary completely.', got %q", finalText)
 	}
-
-	var payload struct {
-		Messages []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(sc.requests[1].Body, &payload); err != nil {
-		t.Fatalf("decode second request: %v", err)
-	}
-	if len(payload.Messages) == 0 {
-		t.Fatalf("expected non-empty messages in second request")
-	}
-	last := payload.Messages[len(payload.Messages)-1]
-	if last.Role != "user" {
-		t.Fatalf("second request must end with role=user (never trailing assistant prefill), got role=%q body=%s", last.Role, string(sc.requests[1].Body))
+	if sc.calls != 1 {
+		t.Fatalf("expected 1 LLM call (zero wasted follow-up after recall), got %d", sc.calls)
 	}
 }
+
+func TestEnsureValidTrailingRoleAfterSteerInterrupt(t *testing.T) {
+	// Trailing assistant message receives a synthetic user continuation notice.
+	withAsstTail := []Message{
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Do work"}}},
+		{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "Partial output"}}},
+	}
+	got := ensureValidTrailingRoleAfterSteerInterrupt(withAsstTail)
+	if len(got) != 3 || got[len(got)-1].Role != RoleUser {
+		t.Fatalf("expected synthetic trailing user message, got %+v", got)
+	}
+	// Trailing user message is left untouched.
+	withUserTail := []Message{
+		{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Do work"}}},
+	}
+	unchanged := ensureValidTrailingRoleAfterSteerInterrupt(withUserTail)
+	if len(unchanged) != 1 || unchanged[0].Role != RoleUser {
+		t.Fatalf("expected user-tailed messages unchanged, got %+v", unchanged)
+	}
+}
+
+func TestSubagentAtMaxStepsYieldsWithoutFinalizeOnParentSteer(t *testing.T) {
+	parentSteer := newNotifySteerQueue()
+	sc := &scriptedStreamClient{
+		handler: func(ctx context.Context, idx int, _ llm.StreamHTTPRequest) (*http.Response, error) {
+			reader := &pacedSSEReader{
+				ctx: ctx,
+				beforeChunks: []string{
+					"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sub_1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}}]}}]}\n\n",
+				},
+				holdAfter: 20 * time.Millisecond,
+				onMidStream: func() {
+					parentSteer.Push("parent pivot")
+				},
+				afterChunks: []string{
+					"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+					"data: [DONE]\n\n",
+				},
+			}
+			return &http.Response{StatusCode: 200, Body: reader}, nil
+		},
+	}
+
+	var yieldedText string
+	eng := NewDefaultEngine(sc)
+	err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:          "ses_sub_maxsteps_yield",
+		WorktreeDir:        t.TempDir(),
+		Mode:               "plan",
+		ProviderID:         "openai",
+		ModelID:            "gpt-5",
+		MaxSteps:           1,
+		SubtaskDepth:       1,
+		yieldOnParentSteer: parentSteer,
+		UserPrompt:         "Explore files",
+		Sink: EventSinkFunc(func(evt EngineEvent) {
+			if evt.Kind == EngineTextEnd {
+				yieldedText = evt.Text
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("subagent RunTurn failed: %v", err)
+	}
+	if sc.calls != 1 {
+		t.Fatalf("expected exactly 1 LLM call (no wasted finalize step after parent steer), got %d", sc.calls)
+	}
+	if yieldedText != subtaskYieldNotice {
+		t.Fatalf("expected subtaskYieldNotice, got %q", yieldedText)
+	}
+}
+
+func TestForegroundBashDoesNotPromoteWhenSteerRecalledDuringGraceWindow(t *testing.T) {
+	restore := SetBashSteerPromoteGraceForTest(80 * time.Millisecond)
+	defer restore()
+
+	sessID := "ses_bash_recall_grace"
+	defer DeleteSessionBackgroundProcs(sessID)
+
+	q := newNotifySteerQueue()
+	tool := &bashTool{}
+	ws := t.TempDir()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		q.Push("accidental steer")
+		time.Sleep(15 * time.Millisecond)
+		// Recall before the 80ms grace timer elapses.
+		q.Drain()
+	}()
+
+	raw, _ := json.Marshal(map[string]any{
+		"command": "sleep 0.16; printf 'completed-foreground'",
+	})
+	out, err := tool.Execute(context.Background(), ToolContext{
+		SessionID:   sessID,
+		WorktreeDir: ws,
+		Steer:       q,
+	}, raw)
+	if err != nil {
+		t.Fatalf("bash failed: %v", err)
+	}
+	if prom, _ := out.Metadata["promoted"].(bool); prom {
+		t.Fatalf("expected foreground bash NOT to promote after steer recall during grace window, got %+v", out)
+	}
+	if out.Output != "completed-foreground" {
+		t.Fatalf("expected completed-foreground, got %q", out.Output)
+	}
+}
+
+func TestWatchSteerCancelRearmsAfterSpuriousRecallWake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	spurious := make(chan struct{})
+	var mu sync.Mutex
+	var pending bool
+	nextCh := make(chan struct{})
+	first := true
+	src := &rearmSteerStub{
+		hasPending: func() bool { mu.Lock(); defer mu.Unlock(); return pending },
+		notifyCh: func() <-chan struct{} {
+			mu.Lock()
+			defer mu.Unlock()
+			if first {
+				first = false
+				return spurious
+			}
+			return nextCh
+		},
+	}
+
+	triggered, stop := watchSteerCancel(ctx, src, cancel)
+	defer stop()
+
+	// Wake once with HasPending == false (simulating push + immediate recall).
+	close(spurious)
+	time.Sleep(25 * time.Millisecond)
+	if triggered() || ctx.Err() != nil {
+		t.Fatalf("watcher must not cancel when steer was recalled before check")
+	}
+
+	// Now push a real steer; re-armed watcher must cancel immediately.
+	mu.Lock()
+	pending = true
+	close(nextCh)
+	mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("re-armed watcher did not cancel on subsequent steer")
+	}
+	if !triggered() {
+		t.Fatalf("expected triggered() == true after real steer")
+	}
+}
+
+type rearmSteerStub struct {
+	hasPending func() bool
+	notifyCh   func() <-chan struct{}
+}
+
+func (r *rearmSteerStub) Drain() []string           { return nil }
+func (r *rearmSteerStub) HasPending() bool          { return r.hasPending() }
+func (r *rearmSteerStub) NotifyCh() <-chan struct{} { return r.notifyCh() }
