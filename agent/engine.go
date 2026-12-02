@@ -355,6 +355,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 	}
 	var totalRetryWait time.Duration
+	pendingSteerResume := false
 	watchSteer := activeSteerWatchSource(req)
 	steerState := steerTurnState{
 		req: &req, execReq: &execReq, origMode: &origMode, effectiveMode: &effectiveMode,
@@ -375,8 +376,12 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			return nil
 		}
 		if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
+			pendingSteerResume = false
 			msgs = append(msgs, steered...)
 			e.applySteerConfigUpdate(steerState)
+		} else if pendingSteerResume {
+			pendingSteerResume = false
+			msgs = ensureValidTrailingRoleAfterSteerInterrupt(msgs)
 		}
 		if foldUnsignedToolSteps && !tailToolExchangeHasSignedThinking(msgs) {
 			var recovered bool
@@ -669,6 +674,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				return nil
 			}
 			msgs = applyMidStreamSteerResult(step, streamed, msgs, emit)
+			pendingSteerResume = true
 			if step == maxSteps {
 				maxSteps++
 			}

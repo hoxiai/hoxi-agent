@@ -172,6 +172,23 @@ func applyMidStreamSteerResult(step int, streamed stepStreamResult, msgs []Messa
 	})
 }
 
+// ensureValidTrailingRoleAfterSteerInterrupt prevents sending a conversation
+// ending in an assistant prefill message to strict APIs (Anthropic/Gemini) when
+// a mid-stream steer cancelled the previous step after partial visible text was
+// emitted and the user recalled that steer before the next step drained it.
+func ensureValidTrailingRoleAfterSteerInterrupt(msgs []Message) []Message {
+	if len(msgs) == 0 || msgs[len(msgs)-1].Role != RoleAssistant {
+		return msgs
+	}
+	return append(msgs, Message{
+		Role: RoleUser,
+		Content: []ContentBlock{{
+			Type: ContentText,
+			Text: "[System notice: your previous response was interrupted before completion. Continue your task from where you left off without repeating completed work.]",
+		}},
+	})
+}
+
 func isSteerInterruptibleReadTool(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "webfetch", "websearch":

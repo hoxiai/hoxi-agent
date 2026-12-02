@@ -242,9 +242,12 @@ func waitContextWithPulse(ctx context.Context, delay time.Duration, onPulse func
 	return waitContextWithPulseOrSteer(ctx, delay, nil, onPulse)
 }
 
-func waitContextWithPulseOrSteer(ctx context.Context, delay time.Duration, steerCh <-chan struct{}, onPulse func()) bool {
+func waitContextWithPulseOrSteer(ctx context.Context, delay time.Duration, steerSrc SteerSource, onPulse func()) bool {
 	if ctx.Err() != nil {
 		return false
+	}
+	if hasPendingSteer(steerSrc) {
+		return true
 	}
 	if delay <= 0 {
 		return ctx.Err() == nil
@@ -252,28 +255,28 @@ func waitContextWithPulseOrSteer(ctx context.Context, delay time.Duration, steer
 	deadlineTimer := time.NewTimer(delay)
 	defer deadlineTimer.Stop()
 
-	if onPulse == nil || delay <= retryActivityPulseInterval {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-steerCh:
-			return ctx.Err() == nil
-		case <-deadlineTimer.C:
-			return ctx.Err() == nil
-		}
+	steerCh := steerNotifyCh(steerSrc)
+	var pulseCh <-chan time.Time
+	if onPulse != nil && delay > retryActivityPulseInterval {
+		pulseTicker := time.NewTicker(retryActivityPulseInterval)
+		defer pulseTicker.Stop()
+		pulseCh = pulseTicker.C
 	}
 
-	pulseTicker := time.NewTicker(retryActivityPulseInterval)
-	defer pulseTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-steerCh:
-			return ctx.Err() == nil
+			if hasPendingSteer(steerSrc) {
+				return ctx.Err() == nil
+			}
+			// The pending steer was recalled before waking; re-arm and continue
+			// honoring the backoff delay so rate-limited APIs are not hammered early.
+			steerCh = steerNotifyCh(steerSrc)
 		case <-deadlineTimer.C:
 			return ctx.Err() == nil
-		case <-pulseTicker.C:
+		case <-pulseCh:
 			onPulse()
 		}
 	}
@@ -311,7 +314,7 @@ func (e *Engine) waitForStepRetry(
 		}
 	}
 	emitRetry()
-	if !waitContextWithPulseOrSteer(ctx, dec.delay, steerNotifyCh(steerSrc), emitRetry) {
+	if !waitContextWithPulseOrSteer(ctx, dec.delay, steerSrc, emitRetry) {
 		return false
 	}
 	if showUI {
