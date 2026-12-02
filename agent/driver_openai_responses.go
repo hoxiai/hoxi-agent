@@ -3,33 +3,18 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
 const (
-	codexTurnStateHeader          = "X-Codex-Turn-State"
-	maxCodexTurnStateBytes        = 4096
-	maxCodexTurnStateCacheEntries = maxTurnContextCacheEntries
+	codexTurnStateHeader   = "X-Codex-Turn-State"
+	maxCodexTurnStateBytes = 4096
 )
-
-type codexTurnStateEntry struct {
-	sessionID string
-	value     string
-	updatedAt time.Time
-}
-
-func makeCodexTurnStateKey(cacheKey, providerID, modelID string) string {
-	return strings.TrimSpace(cacheKey) + "\x00" +
-		strings.ToLower(strings.TrimSpace(providerID)) + "\x00" +
-		strings.ToLower(strings.TrimSpace(modelID))
-}
 
 func isValidCodexTurnState(val string) bool {
 	if val == "" || len(val) > maxCodexTurnStateBytes {
@@ -84,9 +69,19 @@ func applyCodexTurnStateHeader(req *llm.StreamHTTPRequest, turnState string) {
 	req.ExtraHeaders = headers
 }
 
-func isCodexTurnStateClearError(err error) bool {
-	var httpErr *llm.StreamHTTPError
-	return errors.As(err, &httpErr) && httpErr != nil && httpErr.StatusCode == http.StatusBadRequest
+// openTurnStream echoes the first valid routing token only within the current
+// RunTurn and target. Attach to a per-attempt copy so retries see a token from
+// response headers even when the stream body failed to finish.
+func (e *Engine) openTurnStream(ctx context.Context, req llm.StreamHTTPRequest, state *string) (*http.Response, error) {
+	if state == nil || req.Target.Protocol != llm.ProtocolOpenAIResponses {
+		return e.stream.OpenStream(ctx, req)
+	}
+	applyCodexTurnStateHeader(&req, *state)
+	resp, err := e.stream.OpenStream(ctx, req)
+	if *state == "" && err == nil && resp != nil {
+		*state = extractCodexTurnStateHeader(resp.Header)
+	}
+	return resp, err
 }
 
 func isCodexBackendTarget(target llm.StreamTarget) bool {

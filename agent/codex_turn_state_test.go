@@ -15,7 +15,7 @@ import (
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
-func TestCodexTurnStateCapturedStep1ReplayedStep2AndClearedOnForgetAnd400(t *testing.T) {
+func TestCodexTurnStateReplaysWithinButNeverAcrossTurns(t *testing.T) {
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "note.txt"), []byte("hello codex\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -52,14 +52,14 @@ func TestCodexTurnStateCapturedStep1ReplayedStep2AndClearedOnForgetAnd400(t *tes
 					"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n"
 				return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
 			case 2:
-				// Turn 1 Step 2: rotate sticky token and finish turn.
+				// Turn 1 Step 2: a later token must not escape this turn.
 				h := make(http.Header)
 				h.Set(codexTurnStateHeader, "ts_step_2_token")
 				sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Read note.txt.\"}\n\n" +
 					"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":150,\"output_tokens\":10}}}\n\n"
 				return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
 			case 3:
-				// Turn 2 Step 1 (same session/model): should receive ts_step_2_token.
+				// Turn 2 Step 1 (same session/model/cache key): no inherited token.
 				sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 2 ok.\"}\n\n" +
 					"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":180,\"output_tokens\":10}}}\n\n"
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse))}, nil
@@ -71,8 +71,8 @@ func TestCodexTurnStateCapturedStep1ReplayedStep2AndClearedOnForgetAnd400(t *tes
 					"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}}\n\n"
 				return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
 			case 5:
-				// Turn 4 Step 1: receives ts_turn_3_token, returns HTTP 400 -> must clear stored state.
-				return nil, &llm.StreamHTTPError{StatusCode: http.StatusBadRequest, Message: "invalid turn state"}
+				// An unrelated bad request must not extend the previous turn's lifetime.
+				return nil, &llm.StreamHTTPError{StatusCode: http.StatusBadRequest, Message: "invalid request"}
 			case 6:
 				// Turn 5 Step 1 (after 400): must NOT echo cleared ts_turn_3_token.
 				sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 5 ok.\"}\n\n" +
@@ -88,6 +88,7 @@ func TestCodexTurnStateCapturedStep1ReplayedStep2AndClearedOnForgetAnd400(t *tes
 	runTurn := func(prompt string) error {
 		return eng.RunTurn(context.Background(), TurnRequest{
 			SessionID:   "ses_codex_sticky",
+			CacheKey:    "sticky-prompt-cache",
 			WorktreeDir: ws,
 			Mode:        "build",
 			ProviderID:  "openai",
@@ -116,9 +117,9 @@ func TestCodexTurnStateCapturedStep1ReplayedStep2AndClearedOnForgetAnd400(t *tes
 	want := []string{
 		"",                // call 1 (Turn 1 Step 1)
 		"ts_step_1_token", // call 2 (Turn 1 Step 2)
-		"ts_step_2_token", // call 3 (Turn 2 Step 1)
+		"",                // call 3 (Turn 2 Step 1)
 		"",                // call 4 (Turn 3 Step 1 after ForgetSession)
-		"ts_turn_3_token", // call 5 (Turn 4 Step 1 -> HTTP 400 clears)
+		"",                // call 5 (Turn 4 Step 1)
 		"",                // call 6 (Turn 5 Step 1 after 400)
 	}
 	if len(seenHeaders) != len(want) {
@@ -220,6 +221,39 @@ func TestCodexTurnStateClearedOnModelSwitchAndSessionlessInTurnReplay(t *testing
 	}
 }
 
+func TestCodexTurnStateReplaysOnRetryAfterIncompleteStream(t *testing.T) {
+	var seen []string
+	stream := &scriptedResponsesStreamClient{
+		target: llm.StreamTarget{
+			ProviderID: "openai", ModelID: "gpt-5.4-codex", HasEndpoint: true,
+			Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://chatgpt.com/backend-api/codex",
+		},
+		handler: func(_ context.Context, req llm.StreamHTTPRequest) (*http.Response, error) {
+			seen = append(seen, req.ExtraHeaders[codexTurnStateHeader])
+			switch len(seen) {
+			case 1:
+				h := make(http.Header)
+				h.Set(codexTurnStateHeader, "ts_retry")
+				return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
+			case 2:
+				sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			default:
+				return nil, fmt.Errorf("unexpected call %d", len(seen))
+			}
+		},
+	}
+	eng := NewDefaultEngine(stream)
+	eng.SetStepRetryDelays([]time.Duration{time.Millisecond})
+	if err := eng.RunTurn(context.Background(), TurnRequest{SessionID: "ses_retry", WorktreeDir: t.TempDir(), UserPrompt: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != "" || seen[1] != "ts_retry" {
+		t.Fatalf("first request and retry headers = %v; want [empty ts_retry]", seen)
+	}
+}
+
 func TestCodexTurnStateBoundsValidationExplicitHeaderAndNonResponsesIsolation(t *testing.T) {
 	// 1. Header value bounds and control-character rejection.
 	hOK := http.Header{codexTurnStateHeader: []string{strings.Repeat("a", maxCodexTurnStateBytes)}}
@@ -262,35 +296,4 @@ func TestCodexTurnStateBoundsValidationExplicitHeaderAndNonResponsesIsolation(t 
 		}
 	}
 
-	// 4. Bounded cache size eviction (maxCodexTurnStateCacheEntries) and ForgetSession by sessionID with custom CacheKey.
-	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
-	eng := &Engine{nowFn: func() time.Time { return now }}
-	target := llm.StreamTarget{ProviderID: "openai", ModelID: "gpt-5.4-codex", Protocol: llm.ProtocolOpenAIResponses}
-	for i := 0; i < maxCodexTurnStateCacheEntries+10; i++ {
-		now = now.Add(time.Second)
-		eng.saveCodexTurnState(fmt.Sprintf("ck_%03d", i), fmt.Sprintf("ses_%03d", i), target, fmt.Sprintf("tok_%03d", i))
-	}
-	eng.turnContextMu.Lock()
-	cacheLen := len(eng.codexTurnStates)
-	eng.turnContextMu.Unlock()
-	if cacheLen != maxCodexTurnStateCacheEntries {
-		t.Fatalf("expected bounded cache len=%d, got %d", maxCodexTurnStateCacheEntries, cacheLen)
-	}
-	if got := eng.loadCodexTurnState("ck_000", target); got != "" {
-		t.Fatalf("expected oldest entry ck_000 to be evicted, got %q", got)
-	}
-	latestKey := fmt.Sprintf("ck_%03d", maxCodexTurnStateCacheEntries+9)
-	if got := eng.loadCodexTurnState(latestKey, target); got == "" {
-		t.Fatalf("expected newest entry %s to remain cached", latestKey)
-	}
-
-	// ForgetSession clears custom CacheKey entries sharing the forgotten sessionID.
-	eng.saveCodexTurnState("ses_parent::subtask::explore", "ses_parent", target, "tok_sub")
-	if got := eng.loadCodexTurnState("ses_parent::subtask::explore", target); got != "tok_sub" {
-		t.Fatalf("expected subtask turn state to be stored, got %q", got)
-	}
-	eng.ForgetSession("ses_parent")
-	if got := eng.loadCodexTurnState("ses_parent::subtask::explore", target); got != "" {
-		t.Fatalf("expected ForgetSession to clear subtask entry tied to sessionID, got %q", got)
-	}
 }

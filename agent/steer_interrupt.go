@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	subtaskYieldNotice       = "[Subagent yielded early so the main agent can handle new user steering input]"
-	steerSkippedToolMessage  = "[Skipped: new user steering input received]"
-	steerCancelToolMessage   = "[Cancelled: new user steering input received]"
+	subtaskYieldNotice      = "[Subagent yielded early so the main agent can handle new user steering input]"
+	steerSkippedToolMessage = "[Skipped: new user steering input received]"
+	steerCancelToolMessage  = "[Cancelled: new user steering input received]"
 )
 
 func resolveInitialTurnMode(req *TurnRequest, agentMap map[string]llm.AgentSpec) (origMode, effectiveMode, callerSystem string) {
@@ -236,30 +236,29 @@ func emitSteerAbortedTool(step int, call ToolCall, partID, msg string, skipped b
 }
 
 type steerTurnState struct {
-	req               *TurnRequest
-	execReq           *TurnRequest
-	origMode          *string
-	effectiveMode     *string
-	callerSystem      *string
-	target            *llm.StreamTarget
-	drv               *ModelDriver
-	systemPrompt      *string
-	toolSpecs         *[]ToolSpec
-	compactLimit      *int
-	contextThresholds *turnContextThresholds
-	effectiveEffort   *string
-	effectiveFast     *bool
-	maxSteps          *int
-	msgs              *[]Message
+	req                 *TurnRequest
+	execReq             *TurnRequest
+	origMode            *string
+	effectiveMode       *string
+	callerSystem        *string
+	target              *llm.StreamTarget
+	drv                 *ModelDriver
+	systemPrompt        *string
+	toolSpecs           *[]ToolSpec
+	compactLimit        *int
+	contextThresholds   *turnContextThresholds
+	effectiveEffort     *string
+	effectiveFast       *bool
+	maxSteps            *int
+	msgs                *[]Message
 	catalog             *hostToolCatalog
 	tokenTracker        *contextTokenTracker
-	turnStateCacheKey   string
 	localCodexTurnState *string
 	agentMap            map[string]llm.AgentSpec
-	cfgDoc            map[string]any
-	externalCollab    bool
-	step              int
-	emit              func(EngineEvent)
+	cfgDoc              map[string]any
+	externalCollab      bool
+	step                int
+	emit                func(EngineEvent)
 }
 
 // applySteerConfigUpdate applies live mode, model/provider, and effort updates
@@ -351,8 +350,6 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 					prevTarget := *st.target
 					providerChanged := !strings.EqualFold(resolved.ProviderID, prevTarget.ProviderID) || resolved.Protocol != prevTarget.Protocol
 					*st.target = applyConfigContextTargetOptions(resolved, st.cfgDoc)
-					e.clearCodexTurnState(st.turnStateCacheKey, prevTarget)
-					e.clearOtherCodexTurnStates(st.turnStateCacheKey, *st.target)
 					if st.localCodexTurnState != nil {
 						*st.localCodexTurnState = ""
 					}

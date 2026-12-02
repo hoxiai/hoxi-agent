@@ -201,15 +201,15 @@ type prefixFingerprint struct {
 }
 
 type turnContextSnapshot struct {
-	sessionID         string
-	scale             float64
-	lastPrompt        int
-	prePrunePrompt    int
-	prunedInTurn      bool
-	lastPrunePlan     pruneReplayPlan
-	lastUsage         TokenUsage
-	lastObservedAt    time.Time
-	lastFingerprint   prefixFingerprint
+	sessionID          string
+	scale              float64
+	lastPrompt         int
+	prePrunePrompt     int
+	prunedInTurn       bool
+	lastPrunePlan      pruneReplayPlan
+	lastUsage          TokenUsage
+	lastObservedAt     time.Time
+	lastFingerprint    prefixFingerprint
 	prefixCacheWarm    bool
 	avoidInPlacePrune  bool
 	confirmedColdRelay bool
@@ -229,15 +229,15 @@ type contextTokenTracker struct {
 	awaitingCacheWarmProbe bool
 	confirmedColdRelay     bool
 	prunedInTurn           bool
-	prePrunePrompt    int
-	lastPrunePlan     pruneReplayPlan
-	lastUsage         TokenUsage
-	lastFingerprint   prefixFingerprint
-	hasObservation    bool
-	observedPrompt    int
-	observedAt        time.Time
-	nowFn             func() time.Time
-	onDiagnostic      func(DiagnosticEntry)
+	prePrunePrompt         int
+	lastPrunePlan          pruneReplayPlan
+	lastUsage              TokenUsage
+	lastFingerprint        prefixFingerprint
+	hasObservation         bool
+	observedPrompt         int
+	observedAt             time.Time
+	nowFn                  func() time.Time
+	onDiagnostic           func(DiagnosticEntry)
 }
 
 func newContextTokenTracker() *contextTokenTracker {
@@ -383,14 +383,14 @@ func (t *contextTokenTracker) Snapshot() (turnContextSnapshot, bool) {
 		return turnContextSnapshot{}, false
 	}
 	return turnContextSnapshot{
-		scale:             t.scale,
-		lastPrompt:        t.observedPrompt,
-		prePrunePrompt:    t.prePrunePrompt,
-		prunedInTurn:      t.prunedInTurn,
-		lastPrunePlan:     t.lastPrunePlan,
-		lastUsage:         t.lastUsage,
-		lastObservedAt:    t.observedAt,
-		lastFingerprint:   t.lastFingerprint,
+		scale:              t.scale,
+		lastPrompt:         t.observedPrompt,
+		prePrunePrompt:     t.prePrunePrompt,
+		prunedInTurn:       t.prunedInTurn,
+		lastPrunePlan:      t.lastPrunePlan,
+		lastUsage:          t.lastUsage,
+		lastObservedAt:     t.observedAt,
+		lastFingerprint:    t.lastFingerprint,
 		prefixCacheWarm:    t.prefixCacheWarm,
 		avoidInPlacePrune:  t.avoidInPlacePrune,
 		confirmedColdRelay: t.confirmedColdRelay,

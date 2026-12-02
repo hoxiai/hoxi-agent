@@ -33,6 +33,7 @@ type stepContextBudgetInput struct {
 	autoScaledSteps bool
 	effectiveEffort string
 	effectiveFast   bool
+	turnState       *string
 	emit            func(EngineEvent)
 }
 
@@ -190,6 +191,7 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 			FastMode:       in.effectiveFast,
 			CacheWarm:      inPlaceCacheWarm,
 			MeasuredTokens: inPlaceTokens,
+			TurnState:      in.turnState,
 		}
 		if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(
 			ctx,

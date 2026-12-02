@@ -90,7 +90,6 @@ type Engine struct {
 	noFastMode           sync.Map
 	turnContextMu        sync.Mutex
 	turnContextMap       map[string]turnContextSnapshot
-	codexTurnStates      map[string]codexTurnStateEntry
 	subtaskMu            sync.RWMutex
 	subtaskSem           chan struct{}
 }
@@ -147,7 +146,6 @@ func (e *Engine) ForgetSession(sessionID string) {
 			delete(e.turnContextMap, k)
 		}
 	}
-	e.forgetCodexTurnStatesLocked(sid, prefix)
 	e.turnContextMu.Unlock()
 }
 
@@ -256,8 +254,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	if effectiveCacheKey == "" {
 		effectiveCacheKey = strings.TrimSpace(req.SessionID)
 	}
-	turnStateCacheKey := resolveTurnStateCacheKey(req, effectiveCacheKey)
-	e.clearOtherCodexTurnStates(turnStateCacheKey, target)
 	localCodexTurnState := ""
 	var priorSnap turnContextSnapshot
 	var hasPriorSnap bool
@@ -365,8 +361,8 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		toolSpecs: &toolSpecs, compactLimit: &compactLimit, contextThresholds: &contextThresholds,
 		effectiveEffort: &effectiveEffort, effectiveFast: &effectiveFast, maxSteps: &maxSteps,
 		msgs: &msgs, catalog: &catalog, tokenTracker: tokenTracker,
-		turnStateCacheKey: turnStateCacheKey, localCodexTurnState: &localCodexTurnState,
-		agentMap: agentMap, cfgDoc: cfgDoc, externalCollab: externalCollab, emit: emit,
+		localCodexTurnState: &localCodexTurnState,
+		agentMap:            agentMap, cfgDoc: cfgDoc, externalCollab: externalCollab, emit: emit,
 	}
 	for step := 1; step <= maxSteps; step++ {
 		steerState.step = step
@@ -414,6 +410,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			autoScaledSteps: autoScaledSteps,
 			effectiveEffort: effectiveEffort,
 			effectiveFast:   effectiveFast,
+			turnState:       &localCodexTurnState,
 			emit:            emit,
 		}, stepContextState{
 			msgs:                        msgs,
@@ -429,7 +426,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		maxSteps = budgetState.maxSteps
 
 		buildStepReq := func() (llm.StreamHTTPRequest, error) {
-			built, buildErr := drv.BuildRequest(ModelRequest{
+			return drv.BuildRequest(ModelRequest{
 				SessionID:    req.SessionID,
 				CacheKey:     req.CacheKey,
 				Target:       target,
@@ -441,10 +438,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				Effort:       effectiveEffort,
 				FastMode:     effectiveFast,
 			})
-			if buildErr == nil {
-				e.attachCodexTurnState(&built, turnStateCacheKey, localCodexTurnState)
-			}
-			return built, buildErr
 		}
 		httpReq, err := buildStepReq()
 		if err != nil {
@@ -489,13 +482,11 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			}
 			openStarted := time.Now()
 			stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
-			resp, openErr := e.stream.OpenStream(stepStreamCtx, httpReq)
+			resp, openErr := e.openTurnStream(stepStreamCtx, httpReq, &localCodexTurnState)
 			headerLatency := time.Since(openStarted)
-			e.observeCodexTurnState(resp, openErr, turnStateCacheKey, req.SessionID, target, &localCodexTurnState)
 			if openErr != nil {
 				cancelStepStream()
 				if target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, openErr) {
-					e.clearCodexTurnState(turnStateCacheKey, target)
 					localCodexTurnState = ""
 					target.Protocol = llm.ProtocolOpenAI
 					target.FallbackOpenAI = false
@@ -784,7 +775,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			maxSteps++
 		}
 		if step == maxSteps {
-			if finalBlocks, ok := e.runGracefulFinalizeStep(ctx, drv, target, req, systemPrompt, msgs, toolSpecs, maxOut, compactLimit, contextThresholds, tokenTracker, maxSteps, effectiveEffort, foldUnsignedToolSteps, nextPartID, emit); ok {
+			if finalBlocks, ok := e.runGracefulFinalizeStep(ctx, drv, target, req, systemPrompt, msgs, toolSpecs, maxOut, compactLimit, contextThresholds, tokenTracker, maxSteps, effectiveEffort, foldUnsignedToolSteps, &localCodexTurnState, nextPartID, emit); ok {
 				if len(finalBlocks) > 0 {
 					msgs = append(msgs, Message{Role: RoleAssistant, Content: finalBlocks})
 				}
