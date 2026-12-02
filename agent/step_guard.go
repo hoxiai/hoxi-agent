@@ -345,11 +345,17 @@ func (e *Engine) runGracefulFinalizeStep(
 	if err != nil {
 		return nil, false
 	}
+	turnStateCacheKey := strings.TrimSpace(req.CacheKey)
+	if turnStateCacheKey == "" && req.SubtaskDepth == 0 {
+		turnStateCacheKey = strings.TrimSpace(req.SessionID)
+	}
+	e.attachCodexTurnState(&httpReq, turnStateCacheKey, "")
 	openStarted := time.Now()
 	stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
 	defer cancelStepStream()
 	resp, openErr := e.stream.OpenStream(stepStreamCtx, httpReq)
 	headerLatency := time.Since(openStarted)
+	e.observeCodexTurnState(resp, openErr, turnStateCacheKey, req.SessionID, target, nil)
 	if openErr != nil {
 		return nil, false
 	}

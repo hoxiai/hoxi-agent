@@ -12,7 +12,7 @@ type hoxiCodeIndexTool struct{}
 func (t *hoxiCodeIndexTool) Name() string     { return "hoxi_code_index" }
 func (t *hoxiCodeIndexTool) IsReadOnly() bool { return true }
 func (t *hoxiCodeIndexTool) Description() string {
-	return "Navigate workspace code efficiently via the worktree-scoped knowledge graph. Use action='map' first for a PageRank-ordered architectural overview of hub files and key symbols, action='context' to fetch a symbol's source, callees, callers, blast radius, and tests in 1 call, or search -> inspect -> callers/callees/impact -> refresh."
+	return "Navigate workspace code efficiently via the worktree-scoped knowledge graph—prefer this before full-file reads on large files or broad grep scans. Use action='search' to locate symbols/concepts, action='context' to fetch a symbol's source, callees, callers, blast radius, and tests in 1 call, action='inspect' for targeted symbol/line windows, or action='map' for a PageRank-ordered architectural overview of hub files and key symbols."
 }
 func (t *hoxiCodeIndexTool) Parameters() map[string]any {
 	return map[string]any{

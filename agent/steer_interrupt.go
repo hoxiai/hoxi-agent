@@ -251,9 +251,11 @@ type steerTurnState struct {
 	effectiveFast     *bool
 	maxSteps          *int
 	msgs              *[]Message
-	catalog           *hostToolCatalog
-	tokenTracker      *contextTokenTracker
-	agentMap          map[string]llm.AgentSpec
+	catalog             *hostToolCatalog
+	tokenTracker        *contextTokenTracker
+	turnStateCacheKey   string
+	localCodexTurnState *string
+	agentMap            map[string]llm.AgentSpec
 	cfgDoc            map[string]any
 	externalCollab    bool
 	step              int
@@ -346,8 +348,14 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 			resolved := e.stream.ResolveStreamTarget(nextProvider, newModel)
 			if resolved.HasEndpoint {
 				if nextDrv, err := e.drivers.Create(resolved.Protocol); err == nil {
-					providerChanged := !strings.EqualFold(resolved.ProviderID, st.target.ProviderID) || resolved.Protocol != st.target.Protocol
+					prevTarget := *st.target
+					providerChanged := !strings.EqualFold(resolved.ProviderID, prevTarget.ProviderID) || resolved.Protocol != prevTarget.Protocol
 					*st.target = applyConfigContextTargetOptions(resolved, st.cfgDoc)
+					e.clearCodexTurnState(st.turnStateCacheKey, prevTarget)
+					e.clearOtherCodexTurnStates(st.turnStateCacheKey, *st.target)
+					if st.localCodexTurnState != nil {
+						*st.localCodexTurnState = ""
+					}
 					*st.drv = nextDrv
 					st.req.ProviderID = nextProvider
 					st.req.ModelID = newModel

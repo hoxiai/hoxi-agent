@@ -165,3 +165,176 @@ func TestPartialPatchInvalidatesReadsAndBoundsRetries(t *testing.T) {
 		t.Fatal("repeated partial writes reset their own retry limit")
 	}
 }
+
+func TestEnvelopeAnchorFallbackSafeAcceptAndStrictReject(t *testing.T) {
+	const src = "" +
+		"package demo\n" +
+		"\n" +
+		"func alpha() int {\n" +
+		"	v := computeAlpha()\n" +
+		"	return v\n" +
+		"}\n" +
+		"\n" +
+		"func beta() int {\n" +
+		"	v := computeBeta()\n" +
+		"	return v\n" +
+		"}\n" +
+		"\n" +
+		"func gamma() int {\n" +
+		"	shared := 1\n" +
+		"	return shared\n" +
+		"}\n" +
+		"\n" +
+		"func delta() int {\n" +
+		"	shared := 1\n" +
+		"	return shared\n" +
+		"}\n"
+
+	t.Run("accepts stale anchor with strictly unique old body", func(t *testing.T) {
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func alpha(ctx context.Context)\n \tv := computeAlpha()\n-\treturn v\n+\treturn v + 1\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(src, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected stale anchor with unique body to succeed, got: %v", err)
+		}
+		if !strings.Contains(got, "computeAlpha()\n\treturn v + 1\n") || !strings.Contains(got, "computeBeta()\n\treturn v\n") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("accepts shifted single anchor located after unique old body", func(t *testing.T) {
+		// Anchor matches "func beta() int {" (after alpha), while old uniquely matches in lines[cursor:] before beta.
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func beta() int {\n \tv := computeAlpha()\n-\treturn v\n+\treturn v * 2\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(src, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected shifted anchor with unique body in lines[cursor:] to succeed, got: %v", err)
+		}
+		if !strings.Contains(got, "computeAlpha()\n\treturn v * 2\n") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("prefers exact unique match before trimmed whitespace match on stale anchor", func(t *testing.T) {
+		const wsSrc = "func one() {\n    target()\n}\nfunc two() {\n\ttarget()\n}\n"
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: ws.go\n@@ func staleHeader()\n-    target()\n+    updated()\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(wsSrc, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected exact unique match to win over whitespace-normalized match, got: %v", err)
+		}
+		want := "func one() {\n    updated()\n}\nfunc two() {\n\ttarget()\n}\n"
+		if got != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("accepts unique trimmed-whitespace match on stale anchor", func(t *testing.T) {
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func staleBeta()\n   v := computeBeta()\n-  return v\n+\treturn v + 10\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(src, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected unique trimmed-whitespace match on stale anchor to succeed, got: %v", err)
+		}
+		if !strings.Contains(got, "computeBeta()\n\treturn v + 10\n") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("rejects stale anchor with ambiguous old body", func(t *testing.T) {
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func nonexistent()\n \tshared := 1\n-\treturn shared\n+\treturn shared + 1\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(src, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguous error for stale anchor + duplicate body, got: %v", err)
+		}
+	})
+
+	t.Run("rejects stale anchor with whitespace-ambiguous old body", func(t *testing.T) {
+		const wsDup = "func a() {\n  dup()\n}\nfunc b() {\n    dup()\n}\n"
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: ws.go\n@@ func stale()\n-dup()\n+fixed()\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(wsDup, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguous error for whitespace-ambiguous fallback, got: %v", err)
+		}
+	})
+
+	t.Run("rejects shifted single anchor when old body is ambiguous", func(t *testing.T) {
+		// Anchor matches "func delta() int {" (after gamma), while old matches in both gamma and delta.
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func delta() int {\n-\treturn v\n+\treturn 0\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(src, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguous error for shifted anchor + ambiguous body, got: %v", err)
+		}
+	})
+
+	t.Run("rejects empty old pure insertion with unmatched anchor", func(t *testing.T) {
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func doesNotExist()\n+// injected line\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(src, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "did not match") {
+			t.Fatalf("expected rejection for empty old with bad anchor, got: %v", err)
+		}
+	})
+
+	t.Run("rejects out-of-order hunks even when second hunk has stale anchor and unique body", func(t *testing.T) {
+		// Hunk 1 patches beta (advancing cursor past alpha); Hunk 2 tries to patch alpha (before cursor).
+		ops, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func beta() int {\n \tv := computeBeta()\n-\treturn v\n+\treturn v + 2\n@@ func staleAlpha()\n \tv := computeAlpha()\n-\treturn v\n+\treturn v + 1\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(src, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "did not match") {
+			t.Fatalf("expected out-of-order hunk before cursor to be rejected, got: %v", err)
+		}
+	})
+
+	t.Run("honors End of File constraint on stale anchor fallback", func(t *testing.T) {
+		opsOK, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func staleDelta()\n \treturn shared\n-}\n+}\n+// eof\n*** End of File\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse eof ok: %v", err)
+		}
+		got, err := applyPatchHunks(src, opsOK[0].hunks)
+		if err != nil || !strings.HasSuffix(got, "\n// eof\n") {
+			t.Fatalf("expected EOF fallback with stale anchor to succeed, err=%v got=%q", err, got)
+		}
+
+		opsBad, err := parseMultiFilePatch("*** Begin Patch\n*** Update File: demo.go\n@@ func staleAlpha()\n \tv := computeAlpha()\n-\treturn v\n+\treturn 0\n*** End of File\n*** End Patch")
+		if err != nil {
+			t.Fatalf("parse eof bad: %v", err)
+		}
+		if _, err := applyPatchHunks(src, opsBad[0].hunks); err == nil {
+			t.Fatal("expected non-EOF unique hunk with End of File marker to be rejected")
+		}
+	})
+}
+
+func TestCodeIndexPromptGuidanceBeforeLargeFullFileReads(t *testing.T) {
+	for _, preferApplyPatch := range []bool{false, true} {
+		prompt := buildNativeGuidanceBlockForTarget("build", 0, nil, false, preferApplyPatch)
+		for _, want := range []string{"Prefer hoxi_code_index", "search", "context", "inspect", "full-file reads"} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("preferApplyPatch=%v: expected %q in native guidance:\n%s", preferApplyPatch, want, prompt)
+			}
+		}
+	}
+	desc := (&hoxiCodeIndexTool{}).Description()
+	for _, want := range []string{"full-file reads", "search", "context", "inspect"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("expected %q in hoxi_code_index description:\n%s", want, desc)
+		}
+	}
+}
