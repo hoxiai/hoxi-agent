@@ -149,9 +149,15 @@ func (e *Engine) tryInPlaceCompaction(
 	if err != nil {
 		return "", false
 	}
+	turnStateCacheKey := strings.TrimSpace(inPlace.CacheKey)
+	if turnStateCacheKey == "" {
+		turnStateCacheKey = strings.TrimSpace(inPlace.SessionID)
+	}
+	e.attachCodexTurnState(&httpReq, turnStateCacheKey, "")
 	openStarted := time.Now()
 	resp, err := e.stream.OpenStream(ctx, httpReq)
 	headerLatency := time.Since(openStarted)
+	e.observeCodexTurnState(resp, err, turnStateCacheKey, inPlace.SessionID, inPlace.Target, nil)
 	if err != nil {
 		return "", false
 	}

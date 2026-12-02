@@ -164,6 +164,16 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 
 	anchorPositions, missingAnchor := findAnchorChainPositions(lines, h.anchors, cursor)
 	if len(anchorPositions) == 0 {
+		if len(old) > 0 {
+			// When an @@ context header is stale or abbreviated, allow a strictly
+			// unique match of the hunk body in lines[cursor:] without weakening
+			// ambiguity or ordering checks.
+			if matched, fbErr := matchEnvelopeLines(lines, old, cursor, h.eof, false); fbErr == nil {
+				return matched, nil
+			} else if strings.Contains(fbErr.Error(), "ambiguous") {
+				return -1, fmt.Errorf("hunk %d anchor %q did not match and hunk body (%q): %w", hunkNum, missingAnchor, old[0], fbErr)
+			}
+		}
 		return -1, fmt.Errorf("hunk %d anchor %q: did not match file contents", hunkNum, missingAnchor)
 	}
 	if len(old) == 0 {
@@ -182,13 +192,23 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 		if err == nil {
 			return matched, nil
 		}
-		// If the model repeated or modified the anchor line itself as the first line
-		// of the hunk body, accept an unambiguous match starting right at the anchor.
-		if !h.eof && ap >= cursor && strings.Contains(err.Error(), "did not match") {
-			for _, normalize := range envelopeNormalizers {
-				if linesMatchAt(lines, old, ap, normalize) {
-					return ap, nil
+		if strings.Contains(err.Error(), "did not match") {
+			// If the model repeated or modified the anchor line itself as the first line
+			// of the hunk body, accept an unambiguous match starting right at the anchor.
+			if !h.eof && ap >= cursor {
+				for _, normalize := range envelopeNormalizers {
+					if linesMatchAt(lines, old, ap, normalize) {
+						return ap, nil
+					}
 				}
+			}
+			// If old starts slightly before the matched anchor (still >= cursor) or
+			// spans across a shifted anchor line, fall back only when old uniquely
+			// matches in lines[cursor:] (preferring exact before trimmed-whitespace).
+			if fbMatched, fbErr := matchEnvelopeLines(lines, old, cursor, h.eof, false); fbErr == nil {
+				return fbMatched, nil
+			} else if strings.Contains(fbErr.Error(), "ambiguous") {
+				return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], fbErr)
 			}
 		}
 		return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], err)
@@ -231,6 +251,11 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 		if len(matched) == 1 {
 			return matched[0], nil
 		}
+	}
+	if fbMatched, fbErr := matchEnvelopeLines(lines, old, cursor, h.eof, false); fbErr == nil {
+		return fbMatched, nil
+	} else if strings.Contains(fbErr.Error(), "ambiguous") {
+		return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], fbErr)
 	}
 	return -1, fmt.Errorf("hunk %d (%q): did not match file contents", hunkNum, old[0])
 }

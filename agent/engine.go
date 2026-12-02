@@ -90,6 +90,7 @@ type Engine struct {
 	noFastMode           sync.Map
 	turnContextMu        sync.Mutex
 	turnContextMap       map[string]turnContextSnapshot
+	codexTurnStates      map[string]codexTurnStateEntry
 	subtaskMu            sync.RWMutex
 	subtaskSem           chan struct{}
 }
@@ -146,6 +147,7 @@ func (e *Engine) ForgetSession(sessionID string) {
 			delete(e.turnContextMap, k)
 		}
 	}
+	e.forgetCodexTurnStatesLocked(sid, prefix)
 	e.turnContextMu.Unlock()
 }
 
@@ -254,6 +256,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	if effectiveCacheKey == "" {
 		effectiveCacheKey = strings.TrimSpace(req.SessionID)
 	}
+	turnStateCacheKey := resolveTurnStateCacheKey(req, effectiveCacheKey)
+	e.clearOtherCodexTurnStates(turnStateCacheKey, target)
+	localCodexTurnState := ""
 	var priorSnap turnContextSnapshot
 	var hasPriorSnap bool
 	if req.SubtaskDepth == 0 && effectiveCacheKey != "" {
@@ -282,17 +287,14 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	tokenTracker.onDiagnostic = e.onDiagnostic
 	loopGuard := newStepLoopGuard()
 
-	historyLen := len(req.History)
-	msgs := make([]Message, 0, historyLen+2)
+	msgs := make([]Message, 0, len(req.History)+2)
 	msgs = append(msgs, req.History...)
 	userContent := req.UserBlocks
 	if len(userContent) == 0 {
 		userContent = []ContentBlock{{Type: ContentText, Text: req.UserPrompt}}
 	}
-	msgs = append(msgs, Message{
-		Role:    RoleUser,
-		Content: userContent,
-	})
+	msgs = appendCanonicalUserBlocks(msgs, userContent)
+	historyLen := len(msgs) - 1
 	if req.OnFinalMessages != nil {
 		defer func() { req.OnFinalMessages(msgs) }()
 	}
@@ -363,6 +365,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		toolSpecs: &toolSpecs, compactLimit: &compactLimit, contextThresholds: &contextThresholds,
 		effectiveEffort: &effectiveEffort, effectiveFast: &effectiveFast, maxSteps: &maxSteps,
 		msgs: &msgs, catalog: &catalog, tokenTracker: tokenTracker,
+		turnStateCacheKey: turnStateCacheKey, localCodexTurnState: &localCodexTurnState,
 		agentMap: agentMap, cfgDoc: cfgDoc, externalCollab: externalCollab, emit: emit,
 	}
 	for step := 1; step <= maxSteps; step++ {
@@ -377,7 +380,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 		if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
 			pendingSteerResume = false
-			msgs = append(msgs, steered...)
+			msgs = appendCanonicalMessages(msgs, steered...)
 			e.applySteerConfigUpdate(steerState)
 		} else if pendingSteerResume {
 			pendingSteerResume = false
@@ -426,7 +429,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		maxSteps = budgetState.maxSteps
 
 		buildStepReq := func() (llm.StreamHTTPRequest, error) {
-			return drv.BuildRequest(ModelRequest{
+			built, buildErr := drv.BuildRequest(ModelRequest{
 				SessionID:    req.SessionID,
 				CacheKey:     req.CacheKey,
 				Target:       target,
@@ -438,6 +441,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				Effort:       effectiveEffort,
 				FastMode:     effectiveFast,
 			})
+			if buildErr == nil {
+				e.attachCodexTurnState(&built, turnStateCacheKey, localCodexTurnState)
+			}
+			return built, buildErr
 		}
 		httpReq, err := buildStepReq()
 		if err != nil {
@@ -484,9 +491,12 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
 			resp, openErr := e.stream.OpenStream(stepStreamCtx, httpReq)
 			headerLatency := time.Since(openStarted)
+			e.observeCodexTurnState(resp, openErr, turnStateCacheKey, req.SessionID, target, &localCodexTurnState)
 			if openErr != nil {
 				cancelStepStream()
 				if target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, openErr) {
+					e.clearCodexTurnState(turnStateCacheKey, target)
+					localCodexTurnState = ""
 					target.Protocol = llm.ProtocolOpenAI
 					target.FallbackOpenAI = false
 					tokenTracker.InvalidateAnchor(true)
@@ -719,7 +729,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				return nil
 			}
 			if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
-				msgs = append(msgs, steered...)
+				msgs = appendCanonicalMessages(msgs, steered...)
 				e.applySteerConfigUpdate(steerState)
 				if step == maxSteps {
 					maxSteps++

@@ -3,12 +3,91 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
+
+const (
+	codexTurnStateHeader          = "X-Codex-Turn-State"
+	maxCodexTurnStateBytes        = 4096
+	maxCodexTurnStateCacheEntries = maxTurnContextCacheEntries
+)
+
+type codexTurnStateEntry struct {
+	sessionID string
+	value     string
+	updatedAt time.Time
+}
+
+func makeCodexTurnStateKey(cacheKey, providerID, modelID string) string {
+	return strings.TrimSpace(cacheKey) + "\x00" +
+		strings.ToLower(strings.TrimSpace(providerID)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(modelID))
+}
+
+func isValidCodexTurnState(val string) bool {
+	if val == "" || len(val) > maxCodexTurnStateBytes {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func extractCodexTurnStateHeader(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	val := strings.TrimSpace(h.Get(codexTurnStateHeader))
+	if val == "" {
+		for k, vs := range h {
+			if strings.EqualFold(k, codexTurnStateHeader) && len(vs) > 0 {
+				val = strings.TrimSpace(vs[0])
+				break
+			}
+		}
+	}
+	if !isValidCodexTurnState(val) {
+		return ""
+	}
+	return val
+}
+
+func applyCodexTurnStateHeader(req *llm.StreamHTTPRequest, turnState string) {
+	if req == nil || req.Target.Protocol != llm.ProtocolOpenAIResponses {
+		return
+	}
+	state := strings.TrimSpace(turnState)
+	if !isValidCodexTurnState(state) {
+		return
+	}
+	for k := range req.ExtraHeaders {
+		if strings.EqualFold(k, codexTurnStateHeader) {
+			return
+		}
+	}
+	headers := make(map[string]string, len(req.ExtraHeaders)+1)
+	for k, v := range req.ExtraHeaders {
+		headers[k] = v
+	}
+	headers[codexTurnStateHeader] = state
+	req.ExtraHeaders = headers
+}
+
+func isCodexTurnStateClearError(err error) bool {
+	var httpErr *llm.StreamHTTPError
+	return errors.As(err, &httpErr) && httpErr != nil && httpErr.StatusCode == http.StatusBadRequest
+}
 
 func isCodexBackendTarget(target llm.StreamTarget) bool {
 	return llm.IsCodexBackendURL(target.BaseURL)

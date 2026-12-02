@@ -220,3 +220,51 @@ func geminiNeedsThoughtSignatureFallback(target llm.StreamTarget, hasThinkingCon
 		strings.Contains(lower, "gemini-4") ||
 		strings.Contains(lower, "thinking")
 }
+
+func blocksHaveToolResult(blocks []ContentBlock) bool {
+	for _, b := range blocks {
+		if b.Type == ContentToolResult {
+			return true
+		}
+	}
+	return false
+}
+
+// appendCanonicalUserBlocks appends a new plain user turn to msgs using the
+// same consecutive-user block-merging rule as canonical session history replay.
+// Merging into a trailing plain RoleUser message (never into a tool-result
+// message) prevents Turn N live assembly ([user(M0+M1), user(M2)]) from
+// diverging against Turn N+1 replayed history ([user(M0+M1+M2)]) and busting
+// the KV prompt cache, without mutating caller-owned backing slices.
+func appendCanonicalUserBlocks(msgs []Message, userContent []ContentBlock) []Message {
+	if len(userContent) == 0 {
+		return msgs
+	}
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == RoleUser &&
+		!hasToolResultBlocks(msgs[len(msgs)-1]) &&
+		!blocksHaveToolResult(userContent) {
+		prev := msgs[len(msgs)-1]
+		merged := make([]ContentBlock, len(prev.Content)+len(userContent))
+		copy(merged, prev.Content)
+		copy(merged[len(prev.Content):], userContent)
+		msgs[len(msgs)-1] = Message{Role: RoleUser, Content: merged}
+		return msgs
+	}
+	blocks := make([]ContentBlock, len(userContent))
+	copy(blocks, userContent)
+	return append(msgs, Message{
+		Role:    RoleUser,
+		Content: blocks,
+	})
+}
+
+func appendCanonicalMessages(msgs []Message, extra ...Message) []Message {
+	for _, m := range extra {
+		if m.Role == RoleUser {
+			msgs = appendCanonicalUserBlocks(msgs, m.Content)
+		} else {
+			msgs = append(msgs, m)
+		}
+	}
+	return msgs
+}
