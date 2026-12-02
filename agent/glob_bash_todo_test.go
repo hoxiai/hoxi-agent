@@ -161,6 +161,146 @@ func TestGlobDoublestarBracesAndGitignore(t *testing.T) {
 	}
 }
 
+func TestGlobCrossRootStaticPrefixAndGitignore(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := filepath.Join(parent, "gopanel")
+	sibling := filepath.Join(parent, "gopanel-pro")
+	outside := filepath.Join(parent, "other-secret")
+	for _, dir := range []string{
+		primary,
+		filepath.Join(sibling, ".git"),
+		filepath.Join(sibling, "modules", "alerts", "sub"),
+		outside,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(full, body string) {
+		t.Helper()
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(sibling, ".gitignore"), "*.ignored_test.go\n")
+	mustWrite(filepath.Join(sibling, ".env"), "SECRET=1\n")
+	mustWrite(filepath.Join(sibling, "modules", "alerts", "rule_test.go"), "package alerts\n")
+	mustWrite(filepath.Join(sibling, "modules", "alerts", "skip.ignored_test.go"), "package alerts\n")
+	mustWrite(filepath.Join(sibling, "modules", "alerts", "sub", "deep_test.go"), "package sub\n")
+	mustWrite(filepath.Join(outside, "escape_test.go"), "package outside\n")
+	if runtime.GOOS != "windows" {
+		_ = os.Symlink(filepath.Join(outside, "escape_test.go"), filepath.Join(sibling, "modules", "alerts", "link_test.go"))
+	}
+
+	reg := newToolRegistry()
+	vettedTC := ToolContext{WorktreeDir: primary, PermissionVetted: true}
+
+	// 1. Relative sibling prefix `../gopanel-pro/modules/alerts/**/*_test.go` finds nested tests,
+	// preserves prefix in returned paths, honors sibling .gitignore, and skips escaping symlinks.
+	res, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g1", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/alerts/**/*_test.go"}`),
+	}, nil)
+	if res.IsError {
+		t.Fatalf("sibling recursive glob failed: %s", res.Output)
+	}
+	for _, want := range []string{
+		"../gopanel-pro/modules/alerts/rule_test.go",
+		"../gopanel-pro/modules/alerts/sub/deep_test.go",
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Fatalf("expected output to contain %q, got:\n%s", want, res.Output)
+		}
+	}
+	for _, forbidden := range []string{"skip.ignored_test.go", "link_test.go", ".env"} {
+		if strings.Contains(res.Output, forbidden) {
+			t.Fatalf("expected output to exclude %q, got:\n%s", forbidden, res.Output)
+		}
+	}
+
+	// 2. Non-recursive anchored suffix `*.go` matches direct children only (not sub/deep_test.go).
+	anchored, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g2", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/alerts/*.go"}`),
+	}, nil)
+	if anchored.IsError || !strings.Contains(anchored.Output, "../gopanel-pro/modules/alerts/rule_test.go") || strings.Contains(anchored.Output, "deep_test.go") {
+		t.Fatalf("unexpected anchored glob output:\n%s", anchored.Output)
+	}
+
+	// 3. Absolute sibling prefix works identically.
+	absPat := filepath.ToSlash(filepath.Join(sibling, "modules", "alerts")) + "/**/*_test.go"
+	absRes, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g3", Name: "glob", Input: json.RawMessage(fmt.Sprintf(`{"pattern":%q}`, absPat)),
+	}, nil)
+	if absRes.IsError || !strings.Contains(absRes.Output, filepath.ToSlash(filepath.Join(sibling, "modules", "alerts", "sub", "deep_test.go"))) {
+		t.Fatalf("unexpected absolute prefix glob output:\n%s", absRes.Output)
+	}
+
+	// 4. Literal file path and trailing slash directory path work.
+	litRes, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g4", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/alerts/rule_test.go"}`),
+	}, nil)
+	if litRes.IsError || strings.TrimSpace(litRes.Output) != "../gopanel-pro/modules/alerts/rule_test.go" {
+		t.Fatalf("unexpected literal sibling glob output: %q", litRes.Output)
+	}
+	dirRes, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g5", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/alerts/"}`),
+	}, nil)
+	if dirRes.IsError || !strings.Contains(dirRes.Output, "../gopanel-pro/modules/alerts/sub/deep_test.go") {
+		t.Fatalf("unexpected trailing-slash sibling glob output:\n%s", dirRes.Output)
+	}
+
+	// 5. Without PermissionVetted, cross-root glob stays strictly blocked outside WorktreeDir
+	// (including for nonexistent paths outside workspace — no existence oracle).
+	unvettedRes, _ := reg.Execute(context.Background(), ToolContext{WorktreeDir: primary, PermissionVetted: false}, ToolCall{
+		ID: "g6", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/alerts/**/*_test.go"}`),
+	}, nil)
+	if !unvettedRes.IsError || !strings.Contains(unvettedRes.Output, "outside workspace") {
+		t.Fatalf("expected unvetted cross-root glob to fail outside workspace, got isError=%v out=%q", unvettedRes.IsError, unvettedRes.Output)
+	}
+	unvettedMissing, _ := reg.Execute(context.Background(), ToolContext{WorktreeDir: primary, PermissionVetted: false}, ToolCall{
+		ID: "g6b", Name: "glob", Input: json.RawMessage(`{"pattern":"../nonexistent-outside/dir/**/*.go"}`),
+	}, nil)
+	if !unvettedMissing.IsError || !strings.Contains(unvettedMissing.Output, "outside workspace") {
+		t.Fatalf("expected unvetted nonexistent cross-root glob to fail outside workspace without leaking ENOENT, got isError=%v out=%q", unvettedMissing.IsError, unvettedMissing.Output)
+	}
+
+	// 6. Vetted nonexistent cross-root subdirectory returns (no matching files) cleanly instead of ENOENT.
+	missingSub, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g6c", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/future/**/*_test.go"}`),
+	}, nil)
+	if missingSub.IsError || missingSub.Output != "(no matching files)" {
+		t.Fatalf("expected vetted nonexistent cross-root subdir to return (no matching files), got isError=%v out=%q", missingSub.IsError, missingSub.Output)
+	}
+
+	// 7. Symlinked root directory descends properly, while directory symlinks and .git symlinks are skipped.
+	if runtime.GOOS != "windows" {
+		_ = os.Symlink(filepath.Join(sibling, "modules", "alerts"), filepath.Join(sibling, "alerts-link"))
+		_ = os.Symlink(filepath.Join(sibling, "modules", "alerts", "sub"), filepath.Join(sibling, "modules", "alerts", "sub-dir-link"))
+		mustWrite(filepath.Join(sibling, ".git", "config"), "[core]\n")
+		_ = os.Symlink(filepath.Join(sibling, ".git", "config"), filepath.Join(sibling, "modules", "alerts", "git_config_test.go"))
+
+		symRootRes, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+			ID: "g7a", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/alerts-link/**/*_test.go"}`),
+		}, nil)
+		if symRootRes.IsError || !strings.Contains(symRootRes.Output, "../gopanel-pro/alerts-link/sub/deep_test.go") {
+			t.Fatalf("expected symlinked root directory to descend, got isError=%v out=%q", symRootRes.IsError, symRootRes.Output)
+		}
+		if strings.Contains(symRootRes.Output, "git_config_test.go") || strings.Contains(symRootRes.Output, "sub-dir-link") {
+			t.Fatalf("expected .git symlink and dir symlink to be skipped, got:\n%s", symRootRes.Output)
+		}
+	}
+
+	// 8. Mid-path `..` after named segment is not lifted (matches nothing instead of traversing).
+	midDotDot, _ := reg.Execute(context.Background(), vettedTC, ToolCall{
+		ID: "g8", Name: "glob", Input: json.RawMessage(`{"pattern":"../gopanel-pro/modules/../alerts/**/*_test.go"}`),
+	}, nil)
+	if midDotDot.IsError || midDotDot.Output != "(no matching files)" {
+		t.Fatalf("expected mid-path dotdot glob not to lift, got isError=%v out=%q", midDotDot.IsError, midDotDot.Output)
+	}
+}
+
 func TestBashOutputCompactionAndStreaming(t *testing.T) {
 	noisy := "\x1b[32mDownloading 10%\x1b[0m\r\x1b[32mDownloading 50%\x1b[0m\rDownloading 100%\n\x1b]0;WindowTitle\x07Build ready\n"
 	cleaned := stripTerminalControlNoise(noisy)

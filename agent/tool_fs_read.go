@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -218,8 +219,8 @@ func (t *globTool) Parameters() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"pattern": map[string]any{"type": "string", "description": "Glob pattern to match"},
-			"path":    map[string]any{"type": "string", "description": "Optional directory to search"},
+			"pattern": map[string]any{"type": "string", "description": "Glob pattern relative to path (e.g. *.go, **/*_test.go); pass another folder in path instead of leading ../ or absolute paths"},
+			"path":    map[string]any{"type": "string", "description": "Optional directory to search (pass an explicit folder path when searching an additional workspace folder)"},
 			"offset":  map[string]any{"type": "integer", "minimum": 0, "description": "Skip this many matching files; use returned nextOffset to continue"},
 		},
 		"required": []string{"pattern"},
@@ -238,37 +239,66 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 	if args.Offset < 0 {
 		return ToolOutput{Title: "glob", IsError: true}, fmt.Errorf("offset must be nonnegative")
 	}
+	origPat := strings.TrimSpace(args.Pattern)
+	pat := origPat
+	if pat == "" {
+		pat = "*"
+		origPat = "*"
+	}
 	root := tc.WorktreeDir
+	displayPrefix := ""
+	checkedPathLabel := args.Path
 	if strings.TrimSpace(args.Path) != "" {
 		resolved, err := resolveWorkspacePath(tc.WorktreeDir, args.Path, false)
 		if err != nil {
-			return ToolOutput{Title: args.Pattern, IsError: true}, err
+			return ToolOutput{Title: origPat, IsError: true}, err
 		}
 		root = resolved
+	} else if prefix, suffix, ok := splitCrossRootGlobPattern(pat); ok {
+		resolved, err := resolveWorkspacePath(tc.WorktreeDir, prefix, false)
+		if err != nil {
+			return ToolOutput{Title: origPat, IsError: true}, err
+		}
+		root = resolved
+		pat = suffix
+		displayPrefix = prefix
+		checkedPathLabel = prefix
+	}
+	if !tc.PermissionVetted && !isRealPathWithin(tc.WorktreeDir, root) {
+		return ToolOutput{Title: origPat, IsError: true}, fmt.Errorf("glob path %q resolves outside workspace", checkedPathLabel)
 	}
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return ToolOutput{Title: args.Pattern, IsError: true}, err
+		if displayPrefix != "" && errors.Is(err, os.ErrNotExist) {
+			return ToolOutput{Title: origPat, Output: "(no matching files)"}, nil
+		}
+		return ToolOutput{Title: origPat, IsError: true}, err
 	}
 	if !tc.PermissionVetted && !isRealPathWithin(tc.WorktreeDir, realRoot) {
-		return ToolOutput{Title: args.Pattern, IsError: true}, fmt.Errorf("glob path %q resolves outside workspace", args.Path)
+		return ToolOutput{Title: origPat, IsError: true}, fmt.Errorf("glob path %q resolves outside workspace", checkedPathLabel)
 	}
-	pat := strings.TrimSpace(args.Pattern)
-	if pat == "" {
-		pat = "*"
+	rootInfo, err := os.Stat(realRoot)
+	if err != nil {
+		return ToolOutput{Title: origPat, IsError: true}, err
+	}
+	if !rootInfo.IsDir() {
+		if displayPrefix != "" {
+			return ToolOutput{Title: origPat, Output: "(no matching files)"}, nil
+		}
+		return ToolOutput{Title: origPat, IsError: true}, fmt.Errorf("glob path %q is not a directory", checkedPathLabel)
 	}
 	type globEntry struct {
 		path    string
 		modTime time.Time
 	}
-	ignorer := newWorkspaceIgnorer(tc.WorktreeDir, root)
+	ignorer := newWorkspaceIgnorer(tc.WorktreeDir, realRoot)
 	var matches []globEntry
 	const (
 		maxMatches = 200
 		maxCollect = 5000
 	)
 	cappedCollect := false
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -276,7 +306,7 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			return nil
 		}
 		if d.IsDir() {
-			if p != root {
+			if p != realRoot {
 				if shouldSkipSearchDir(d.Name()) {
 					return filepath.SkipDir
 				}
@@ -292,24 +322,38 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			realFile, lErr := filepath.EvalSymlinks(p)
-			if lErr != nil || !isLexicalPathWithin(realRoot, realFile) || isSensitiveAgentPathLexical(realFile) {
+			if lErr != nil || !isLexicalPathWithin(realRoot, realFile) ||
+				hasSkippedSearchSegment(realRoot, realFile) || isSensitiveAgentPathLexical(realFile) {
+				return nil
+			}
+			if st, sErr := os.Stat(realFile); sErr != nil || st.IsDir() {
 				return nil
 			}
 		}
 		if ignorer != nil && ignorer.IsIgnored(p, false) {
 			return nil
 		}
-		rel, err := filepath.Rel(root, p)
+		rel, err := filepath.Rel(realRoot, p)
 		if err != nil {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if matchGlob(pat, relSlash) {
+		matched := false
+		if displayPrefix != "" {
+			matched = matchGlobAnchored(pat, relSlash)
+		} else {
+			matched = matchGlob(pat, relSlash)
+		}
+		if matched {
 			var modTime time.Time
 			if info, iErr := d.Info(); iErr == nil {
 				modTime = info.ModTime()
 			}
-			matches = append(matches, globEntry{path: relSlash, modTime: modTime})
+			entryPath := relSlash
+			if displayPrefix != "" {
+				entryPath = displayPrefix + "/" + relSlash
+			}
+			matches = append(matches, globEntry{path: entryPath, modTime: modTime})
 			if len(matches) >= maxCollect {
 				cappedCollect = true
 				return fs.SkipAll
@@ -318,7 +362,7 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 		return nil
 	})
 	if err != nil && err != fs.SkipAll {
-		return ToolOutput{Title: pat, IsError: true}, err
+		return ToolOutput{Title: origPat, IsError: true}, err
 	}
 	sort.Slice(matches, func(i, j int) bool {
 		if !matches[i].modTime.Equal(matches[j].modTime) {
@@ -327,10 +371,10 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 		return matches[i].path < matches[j].path
 	})
 	if len(matches) == 0 {
-		return ToolOutput{Title: pat, Output: "(no matching files)"}, nil
+		return ToolOutput{Title: origPat, Output: "(no matching files)"}, nil
 	}
 	if args.Offset >= len(matches) {
-		return ToolOutput{Title: pat, Output: "(no more matching files at this offset)"}, nil
+		return ToolOutput{Title: origPat, Output: "(no more matching files at this offset)"}, nil
 	}
 	out, pageEnd := fileListPage(args.Offset, min(len(matches), args.Offset+maxMatches), func(i int) string {
 		return matches[i].path
@@ -344,7 +388,7 @@ func (t *globTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			out += fmt.Sprintf("\n(truncated at %d matches)", len(matches))
 		}
 	}
-	return ToolOutput{Title: pat, Output: out, Metadata: meta}, nil
+	return ToolOutput{Title: origPat, Output: out, Metadata: meta}, nil
 }
 
 // Stop before the registry's output cap so the cursor follows a complete path.

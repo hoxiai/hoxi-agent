@@ -17,6 +17,17 @@ const (
 // supporting recursive `**` directory wildcards, standard `*`/`?`/`[...]`
 // segment wildcards, and `{a,b,c}` brace expansion.
 func matchGlob(pattern, relSlash string) bool {
+	return matchGlobWith(pattern, relSlash, true)
+}
+
+// matchGlobAnchored matches a slash path relative to an explicitly anchored
+// directory prefix without basename shorthand (so `*.go` only matches direct
+// children of that directory while `**/*.go` matches recursively).
+func matchGlobAnchored(pattern, relSlash string) bool {
+	return matchGlobWith(pattern, relSlash, false)
+}
+
+func matchGlobWith(pattern, relSlash string, allowBasenameShorthand bool) bool {
 	rawPat := normalizeGlobSlashes(strings.TrimSpace(pattern))
 	cleanRel := strings.Trim(filepath.ToSlash(relSlash), "/")
 	if rawPat == "" || cleanRel == "" || cleanRel == "." {
@@ -36,7 +47,7 @@ func matchGlob(pattern, relSlash string) bool {
 			return true
 		}
 		// Basename shorthand (e.g. "*.go" or "*.{ts,tsx}") matches at any depth.
-		if !strings.Contains(p, "/") && !strings.Contains(p, "**") {
+		if allowBasenameShorthand && !strings.Contains(p, "/") && !strings.Contains(p, "**") {
 			if matchSingleGlobSegment(p, baseName) {
 				return true
 			}
@@ -48,6 +59,100 @@ func matchGlob(pattern, relSlash string) bool {
 		}
 	}
 	return false
+}
+
+// splitCrossRootGlobPattern extracts a leading static directory prefix from a
+// glob pattern that targets another directory via leading `..`, an absolute `/`
+// path, or a Windows drive root (e.g. `../sibling/modules/**/*_test.go`).
+// It stays fail-closed on tilde/UNC roots, bare filesystem or drive roots, and
+// mid-path `..` after a named segment.
+func splitCrossRootGlobPattern(raw string) (prefix, suffix string, ok bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" || strings.ContainsAny(value, "\x00\r\n") || strings.HasPrefix(value, "~") {
+		return "", "", false
+	}
+	if strings.HasPrefix(value, "//") || strings.HasPrefix(value, `\\`) {
+		return "", "", false
+	}
+	usesBackslashSep := filepath.Separator == '\\' || isWindowsDrivePrefixed(value) || strings.HasPrefix(value, `..\`)
+	cut := strings.IndexAny(value, "*?[]{}")
+	if cut == -1 {
+		cut = len(value)
+	} else if !usesBackslashSep {
+		bs := 0
+		for i := cut - 1; i >= 0 && value[i] == '\\'; i-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			cut--
+		}
+	}
+	head := value[:cut]
+	var lastSep int
+	if usesBackslashSep {
+		lastSep = strings.LastIndexAny(head, `/\`)
+	} else {
+		lastSep = strings.LastIndexByte(head, '/')
+	}
+	if lastSep == -1 {
+		return "", "", false
+	}
+	if lastSep == 0 && strings.HasPrefix(value, "/") {
+		return "", "", false
+	}
+	rawPrefix := value[:lastSep]
+	rawSuffix := value[lastSep+1:]
+	if usesBackslashSep {
+		rawSuffix = strings.TrimLeft(strings.ReplaceAll(rawSuffix, `\`, "/"), "/")
+	} else {
+		rawSuffix = strings.TrimLeft(rawSuffix, "/")
+	}
+	if rawSuffix == "" {
+		if cut < len(value) {
+			return "", "", false
+		}
+		rawSuffix = "**/*"
+	}
+	normPrefix := rawPrefix
+	if usesBackslashSep {
+		normPrefix = strings.ReplaceAll(normPrefix, `\`, "/")
+	}
+	normPrefix = strings.TrimRight(normPrefix, "/")
+	if normPrefix == "" || isWindowsDriveRootOnly(normPrefix) {
+		return "", "", false
+	}
+	isDrive := isWindowsDrivePrefixed(normPrefix)
+	isCrossRoot := strings.HasPrefix(normPrefix, "/") || isDrive || strings.Contains("/"+normPrefix+"/", "/../")
+	if !isCrossRoot {
+		return "", "", false
+	}
+	seenNamed := strings.HasPrefix(normPrefix, "/") || isDrive
+	for _, seg := range strings.Split(normPrefix, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if seenNamed {
+				return "", "", false
+			}
+			continue
+		}
+		seenNamed = true
+	}
+	return normPrefix, rawSuffix, true
+}
+
+func isWindowsDrivePrefixed(p string) bool {
+	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) &&
+		p[1] == ':' && (p[2] == '/' || p[2] == '\\')
+}
+
+func isWindowsDriveRootOnly(p string) bool {
+	s := strings.TrimSpace(strings.ReplaceAll(p, `\`, "/"))
+	if len(s) < 2 || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) || s[1] != ':' {
+		return false
+	}
+	return strings.TrimLeft(s[2:], "/") == ""
 }
 
 func normalizeGlobCandidate(p string) string {
@@ -65,29 +170,14 @@ func normalizeGlobCandidate(p string) string {
 	return p
 }
 
-// normalizeGlobSlashes converts Windows path backslashes into forward slashes
-// without clobbering glob character escapes (`\{`, `\}`, `\[`, `\]`, `\*`, `\?`, `\\`).
+// normalizeGlobSlashes converts Windows path backslashes into forward slashes.
+// On Windows, `\` is a path separator (not a glob escape), so all backslashes
+// become `/`.
 func normalizeGlobSlashes(p string) string {
 	if filepath.Separator != '\\' || !strings.ContainsRune(p, '\\') {
 		return p
 	}
-	var b strings.Builder
-	b.Grow(len(p))
-	for i := 0; i < len(p); i++ {
-		if p[i] == '\\' && i+1 < len(p) {
-			switch p[i+1] {
-			case '{', '}', ',', '[', ']', '*', '?', '\\':
-				b.WriteByte('\\')
-				b.WriteByte(p[i+1])
-				i++
-				continue
-			}
-			b.WriteByte('/')
-			continue
-		}
-		b.WriteByte(p[i])
-	}
-	return b.String()
+	return strings.ReplaceAll(p, `\`, "/")
 }
 
 // expandGlobBraces expands top-level `{a,b}` alternatives with bounded depth
@@ -245,7 +335,17 @@ func newWorkspaceIgnorer(worktreeDir, searchRoot string) *workspaceIgnorer {
 	if strings.TrimSpace(searchRoot) != "" {
 		if absRoot, rErr := filepath.Abs(searchRoot); rErr == nil {
 			cleanRoot := filepath.Clean(absRoot)
-			if cleanRoot != ig.walkBase && isLexicalPathWithin(ig.walkBase, cleanRoot) {
+			if !isLexicalPathWithin(ig.walkBase, cleanRoot) {
+				// Search root lives in an additional workspace folder outside
+				// the primary worktree: anchor gitignore loading to its
+				// enclosing git repo root (if any) or cleanRoot itself.
+				extBase := findEnclosingGitRoot(cleanRoot)
+				if extBase == "" {
+					extBase = cleanRoot
+				}
+				return newWorkspaceIgnorer(extBase, cleanRoot)
+			}
+			if cleanRoot != ig.walkBase {
 				rel, relErr := filepath.Rel(ig.walkBase, cleanRoot)
 				if relErr == nil && rel != "." {
 					cur := ig.walkBase
@@ -269,6 +369,38 @@ func newWorkspaceIgnorer(worktreeDir, searchRoot string) *workspaceIgnorer {
 		}
 	}
 	return ig
+}
+
+func findEnclosingGitRoot(dir string) string {
+	cur := filepath.Clean(dir)
+	homeDir, _ := os.UserHomeDir()
+	homeClean := ""
+	if strings.TrimSpace(homeDir) != "" {
+		homeClean = filepath.Clean(homeDir)
+		if realHome, err := filepath.EvalSymlinks(homeClean); err == nil && realHome != "" {
+			homeClean = filepath.Clean(realHome)
+		}
+	}
+	for depth := 0; depth < 16 && cur != ""; depth++ {
+		if homeClean != "" {
+			curReal := cur
+			if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
+				curReal = filepath.Clean(r)
+			}
+			if curReal == homeClean {
+				break
+			}
+		}
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
 }
 
 func (ig *workspaceIgnorer) EnterDir(dirPath string) {

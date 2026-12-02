@@ -31,8 +31,8 @@ func (t *grepTool) Parameters() map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"pattern":         map[string]any{"type": "string", "description": "Regex or text pattern to search for"},
-			"path":            map[string]any{"type": "string", "description": "Optional file or directory to search"},
-			"include":         map[string]any{"type": "string", "description": "Optional filename glob filter (e.g. *.go)"},
+			"path":            map[string]any{"type": "string", "description": "Optional file or directory to search (pass an explicit folder path when searching an additional workspace folder)"},
+			"include":         map[string]any{"type": "string", "description": "Optional filename glob filter relative to path (e.g. *.go)"},
 			"mode":            map[string]any{"type": "string", "enum": []string{grepModeContent, grepModeFilesWithMatches, grepModeCount}, "description": "Output mode: 'content' (default matching lines), 'files_with_matches' (file paths only), or 'count' (match counts per file)"},
 			"contextLines":    map[string]any{"type": "integer", "minimum": 0, "maximum": 10, "description": "Lines of surrounding context before and after each match in 'content' mode (0-10)"},
 			"caseInsensitive": map[string]any{"type": "boolean", "description": "Perform case-insensitive matching"},
