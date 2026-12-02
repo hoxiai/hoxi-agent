@@ -378,3 +378,76 @@ func TestTaskToolOmittedWhenPermissionTaskDeniesAllAndUnlockedOnPlanPromote(t *t
 		t.Fatalf("expected promoted build mode to restore task schema, got: %v", promoteStream.calls[1].ToolNames)
 	}
 }
+
+func TestBuiltinReviewSubagentIsReadOnlyAndInheritsStrongModelInOrchestrator(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	wsDir := t.TempDir()
+
+	sc := &inspectableStreamClient{
+		responder: func(idx int, call recordedLLMCall) string {
+			if idx == 0 {
+				revArgs, _ := json.Marshal(map[string]any{
+					"subagent_type": "review",
+					"description":   "audit concurrency diff",
+					"prompt":        "Audit modified turn abort paths for lock races and missed cleanup.",
+				})
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t_rev","function":{"name":"task","arguments":` + mustJSONString(string(revArgs)) + `}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+					`data: [DONE]`,
+				}, "\n") + "\n"
+			}
+			if strings.Contains(call.System, "Subagent role: review.") {
+				return "data: {\"choices\":[{\"delta\":{\"content\":\"No real bugs found.\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+			}
+			return "data: {\"choices\":[{\"delta\":{\"content\":\"Review passed.\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+		},
+	}
+
+	eng := agent.NewDefaultEngine(sc)
+	var reviewStartMeta map[string]any
+	err := eng.RunTurn(context.Background(), agent.TurnRequest{
+		SessionID:   "ses_review_subagent",
+		WorktreeDir: wsDir,
+		Mode:        "build",
+		ProviderID:  "anthropic",
+		ModelID:     "claude-opus-4-6",
+		Orchestrator: &agent.OrchestratorConfig{
+			ExecutorProviderID: "openai",
+			ExecutorModelID:    "gpt-5-mini",
+		},
+		UserPrompt: "Review the diff before finishing",
+		Sink: agent.EventSinkFunc(func(evt agent.EngineEvent) {
+			if evt.Kind == agent.EngineSubtaskStart {
+				reviewStartMeta = evt.Metadata
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	sc.mu.Lock()
+	calls := append([]recordedLLMCall(nil), sc.calls...)
+	sc.mu.Unlock()
+
+	var sawReview bool
+	for _, c := range calls {
+		if strings.Contains(c.System, "Subagent role: review.") {
+			sawReview = true
+			if hasToolNamed(c.ToolNames, "write") || hasToolNamed(c.ToolNames, "edit") || hasToolNamed(c.ToolNames, "bash") || hasToolNamed(c.ToolNames, "task") {
+				t.Fatalf("review subagent must be strictly read-only without bash or nested task, got tools: %v", c.ToolNames)
+			}
+			if c.Model != "claude-opus-4-6" {
+				t.Fatalf("expected review subagent to inherit parent's strong model claude-opus-4-6 (not orchestrator executor gpt-5-mini), got %q", c.Model)
+			}
+		}
+	}
+	if !sawReview {
+		t.Fatal("expected built-in review subagent LLM call")
+	}
+	if reviewStartMeta == nil || reviewStartMeta["subagent_type"] != "review" || reviewStartMeta["readOnly"] != true || reviewStartMeta["routing"] != "inherit_parent" {
+		t.Fatalf("unexpected review subtask metadata: %+v", reviewStartMeta)
+	}
+}

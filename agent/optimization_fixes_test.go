@@ -188,12 +188,13 @@ func TestAnthropicSubagentStaticSystemSplitAndFourBreakpointCap(t *testing.T) {
 	kExplore1 := buildSubtaskCacheKey(parent, SubtaskRequest{ParentCallID: "c1"}, "explore")
 	kExplore2 := buildSubtaskCacheKey(parent, SubtaskRequest{ParentCallID: "c2"}, "explore")
 	kScout := buildSubtaskCacheKey(parent, SubtaskRequest{ParentCallID: "c3"}, "scout")
+	kReview := buildSubtaskCacheKey(parent, SubtaskRequest{ParentCallID: "c5"}, "review")
 	kGeneral := buildSubtaskCacheKey(parent, SubtaskRequest{ParentCallID: "c4"}, "general")
 	if kExplore1 != kExplore2 {
 		t.Fatalf("same-type siblings should share cache key: %q vs %q", kExplore1, kExplore2)
 	}
-	if kExplore1 == parent.SessionID || kExplore1 == kScout || kExplore1 == kGeneral || kScout == kGeneral {
-		t.Fatalf("distinct subagent types and parent must stay isolated: explore=%q scout=%q general=%q", kExplore1, kScout, kGeneral)
+	if kExplore1 == parent.SessionID || kExplore1 == kScout || kExplore1 == kReview || kExplore1 == kGeneral || kScout == kGeneral || kReview == kScout || kReview == kGeneral {
+		t.Fatalf("distinct subagent types and parent must stay isolated: explore=%q scout=%q review=%q general=%q", kExplore1, kScout, kReview, kGeneral)
 	}
 }
 
@@ -212,6 +213,9 @@ func TestPlanToBuildPrefixAndSlimSubagentPromptAndCatalog(t *testing.T) {
 	if !strings.Contains(buildSys, "Prefer direct tools in the main turn for simple or localized tasks") ||
 		strings.Contains(buildSys, "and read-only task calls such as explore/scout") {
 		t.Fatalf("expected direct-first anti-delegation guidance without routine explore/scout batching:\n%s", buildSys)
+	}
+	if !strings.Contains(buildSys, "task(subagent_type='review')") {
+		t.Fatalf("expected build/plan prompt to include non-trivial self-audit & review subagent guidance:\n%s", buildSys)
 	}
 
 	roSubSys := buildSystemPrompt(ws, "", "", "plan", 1)

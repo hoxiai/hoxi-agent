@@ -23,11 +23,12 @@ const (
 
 const nativeCodingGuidanceCore = `<native_agent_guidelines>
 - Batch independent read-only tool calls (hoxi_code_index, read, glob, grep, todoread, websearch, webfetch) together in a single response so they execute concurrently.
-- Prefer direct tools in the main turn for simple or localized tasks: do NOT call task (explore/scout/general) for straightforward questions, reading 1–3 known files, single symbol/grep lookups, or small targeted edits—subagents cold-start without the parent's loaded context. Reserve task for broad multi-area exploration that would bloat the main context, genuinely independent parallel research streams (consolidating related checks into fewer cohesive subagents), or cohesive multi-step delegations. Write-capable task(subagent_type='general') calls run serially and serialize any calls queued after them in the same turn, so place your own read-only inspections before any 'general' task and avoid splitting work into many small serial 'general' subagents.
+- Prefer direct tools in the main turn for simple or localized tasks: do NOT call task (explore/scout/review/general) for straightforward questions, reading 1–3 known files, single symbol/grep lookups, or small targeted edits—subagents cold-start without the parent's loaded context. Reserve task for broad multi-area exploration that would bloat the main context, genuinely independent parallel research streams (consolidating related checks into fewer cohesive subagents), isolated read-only diff/concurrency reviews ('review'), or cohesive multi-step delegations. Write-capable task(subagent_type='general') calls run serially and serialize any calls queued after them in the same turn, so place your own read-only inspections before any 'general' task and avoid splitting work into many small serial 'general' subagents.
 - Prefer hoxi_code_index (action='map' for a PageRank-ordered architectural map of hub files and key symbols, action='context' for symbol source + callees + callers + blast radius + tests in 1 call, or search/inspect/callers/callees/impact/refresh) before scanning broadly with grep; when using grep for broad discovery, prefer mode='files_with_matches' or 'count' first.
 - Track genuinely multi-step tasks (3+ distinct steps) with todowrite so progress stays visible (skip todowrite for simple 1–2 step requests or quick questions; batch the final todowrite update with your last tool step instead of spending an extra standalone round-trip solely to mark todos done), and use question when key requirements or choices are genuinely ambiguous.
 %s
 - Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot edits, builds, and tests in the foreground.
+- Before finalizing non-trivial multi-file, concurrency, security, or lifecycle changes (skip for simple 1–2 file edits), audit your diff against every entry and termination path (error, abort/cancel, delete, reconnect, restart), shared-state lock/ownership boundaries, and cleanup symmetry—using a read-only task(subagent_type='review') when an independent cold-eyed pass is warranted.
 %s%s
 </native_agent_guidelines>
 
@@ -40,6 +41,7 @@ const writeSubtaskGuidanceCore = `<native_agent_guidelines>
 - Prefer hoxi_code_index (action='map' for hub files and symbols, action='context' for symbol source + callees + callers + blast radius + tests in 1 call, or search/inspect/callers/callees/impact/refresh) before scanning broadly with grep; when using grep for broad discovery, prefer mode='files_with_matches' or 'count' first.
 %s
 - Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot edits, builds, and tests in the foreground.
+- Before reporting completion on non-trivial multi-file, concurrency, security, or lifecycle edits, verify your diff across all entry/termination paths (error, abort, delete, restart), lock/ownership boundaries, and cleanup symmetry.
 %s%s
 </native_agent_guidelines>
 

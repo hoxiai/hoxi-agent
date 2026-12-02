@@ -94,6 +94,7 @@ const (
 	builtinExploreGuidance = "Broad, strictly read-only codebase and web researcher. Batch read-only search/inspect calls concurrently and return a concise report with exact file paths and line numbers."
 	builtinGeneralGuidance = "General-purpose multi-step research and workspace execution subagent. Keep initial discovery focused, start implementing edits promptly rather than exhausting steps on broad reading, verify outcomes with targeted checks, and summarize findings and changes."
 	builtinScoutGuidance   = "Lightweight read-only multi-area symbol and file locator. Quickly pinpoint relevant files, definitions, and entry points across unfamiliar directories using hoxi_code_index, glob, and grep."
+	builtinReviewGuidance  = "Cold-eyed, strictly read-only code reviewer. Audit the changed code and its callers using hoxi_code_index (context/callers/impact), read, grep, and glob—focusing on correctness bugs, concurrency/lock races, missed termination/error/abort/delete paths, security/permission boundary gaps, and resource cleanup symmetry. Report concrete findings by severity with exact file paths, line numbers, trigger scenarios, and minimal fixes; if no real bugs exist, say so concisely without nitpicking style."
 )
 
 // BuiltinAgents returns Hoxi's default primary modes and subagent profiles,
@@ -162,6 +163,16 @@ func BuiltinAgents() []AgentSpec {
 			Mode:        "subagent",
 			Prompt:      builtinScoutGuidance,
 			Steps:       8,
+			Native:      true,
+			BuiltIn:     true,
+			ReadOnly:    true,
+		},
+		{
+			Name:        "review",
+			Description: "Cold-eyed read-only code review subagent for auditing diffs, concurrency races, security boundaries, and edge cases",
+			Mode:        "subagent",
+			Prompt:      builtinReviewGuidance,
+			Steps:       12,
 			Native:      true,
 			BuiltIn:     true,
 			ReadOnly:    true,

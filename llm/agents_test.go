@@ -3,6 +3,7 @@ package llm
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -196,10 +197,21 @@ func TestHasAnyAllowedSubagent(t *testing.T) {
 			"general": map[string]any{"disable": true},
 			"explore": map[string]any{"disable": true},
 			"scout":   map[string]any{"disable": true},
+			"review":  map[string]any{"disable": true},
 		},
 	}
 	_, disabledMap := LoadAgents(wsDir, allDisabledCfg)
 	if HasAnyAllowedSubagent("build", disabledMap, allDisabledCfg) {
 		t.Fatal("expected disabling every subagent to report no allowed subagents")
+	}
+
+	// Verify built-in read-only review subagent defaults.
+	_, builtinMap := LoadAgents(wsDir, nil)
+	rev, ok := builtinMap["review"]
+	if !ok {
+		t.Fatal("expected built-in 'review' subagent to be registered")
+	}
+	if rev.Mode != "subagent" || !rev.ReadOnly || !rev.BuiltIn || !rev.Native || rev.Steps != 12 || strings.TrimSpace(rev.Prompt) == "" {
+		t.Fatalf("unexpected built-in 'review' subagent spec: %+v", rev)
 	}
 }

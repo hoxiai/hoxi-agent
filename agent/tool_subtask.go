@@ -12,7 +12,7 @@ type subtaskTool struct{}
 func (t *subtaskTool) Name() string     { return "task" }
 func (t *subtaskTool) IsReadOnly() bool { return true }
 func (t *subtaskTool) Description() string {
-	return "Delegate broad research or a cohesive multi-step subtask to an isolated in-process subagent ('executor', 'explore', 'scout', 'general', or custom ID). Skip for simple questions, 1–3 known files, or small edits. Read-only subagents run concurrently; write-capable ones run serially in the shared worktree."
+	return "Delegate broad research, cold-eyed diff review, or a cohesive multi-step subtask to an isolated in-process subagent ('executor', 'explore', 'scout', 'review', 'general', or custom ID). Skip for simple questions, 1–3 known files, or small edits. Read-only subagents run concurrently; write-capable ones run serially in the shared worktree."
 }
 func (t *subtaskTool) Parameters() map[string]any {
 	return map[string]any{
@@ -20,7 +20,7 @@ func (t *subtaskTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"subagent_type": map[string]any{
 				"type":        "string",
-				"description": "Profile: 'executor', 'explore' (default), 'scout', 'general', or custom subagent ID",
+				"description": "Profile: 'executor', 'explore' (default), 'scout', 'review', 'general', or custom subagent ID",
 			},
 			"description": map[string]any{
 				"type":        "string",
