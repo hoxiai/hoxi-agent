@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +26,28 @@ var (
 	hostHooksMu        sync.RWMutex
 	diagnosticRecorder func(DiagnosticEntry)
 	engineAuthPathFunc func() string
+	systemProxyFunc    func(*http.Request) (*url.URL, error)
 )
+
+// SetSystemProxyFunc registers an http.Transport.Proxy callback used by
+// outbound agent HTTP tools (webfetch, websearch, remote HTTP MCP) so GUI
+// desktop hosts can honor OS system proxies when HTTP(S)_PROXY environment
+// variables are absent. Pass nil to revert to http.ProxyFromEnvironment.
+func SetSystemProxyFunc(fn func(*http.Request) (*url.URL, error)) {
+	hostHooksMu.Lock()
+	systemProxyFunc = fn
+	hostHooksMu.Unlock()
+}
+
+func resolveSystemProxyURL(req *http.Request) (*url.URL, error) {
+	hostHooksMu.RLock()
+	fn := systemProxyFunc
+	hostHooksMu.RUnlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return http.ProxyFromEnvironment(req)
+}
 
 // SetDiagnosticRecorder registers a host sink for metadata-only engine
 // diagnostic entries (such as prompt cache drops). Pass nil to disable.

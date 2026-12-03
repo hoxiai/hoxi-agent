@@ -524,3 +524,152 @@ func TestWarmCacheCompactionFailureFallsBackToEmergencyPrune(t *testing.T) {
 		t.Fatal("expected emergency prune fallback when warm-cache proactive compaction fails")
 	}
 }
+
+func TestCrossTurnProbePreservesExtendedCacheAndPartialPrefixBeforePruning(t *testing.T) {
+	ws := t.TempDir()
+	now := time.Date(2026, 12, 3, 12, 30, 0, 0, time.UTC)
+	largeToolOut := strings.Repeat("func extendedCacheKeepLine() int { return 123 }\n", 80) // ~3840B > minToolLen
+
+	var history []Message
+	history = append(history, Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Review project"}}})
+	// 11 reads (~42KB => ~14K est tokens: below trigger=18K on cold Turn 1, and ~18.5K once scaled by Turn 1's 18,500 usage).
+	for i := 0; i < 11; i++ {
+		id := fmt.Sprintf("ext_%d", i)
+		history = append(history,
+			Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: id, Name: "read", Input: json.RawMessage(`{"filePath":"ext.go"}`)}}},
+			Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: id, Text: largeToolOut}}},
+		)
+	}
+
+	var turn1Pruned, turn2Pruned, turn3Pruned bool
+	client := &inPlaceCompactionClient{
+		target: llm.StreamTarget{
+			BaseURL:      "https://api.ainode.example/v1",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 24_000, // trigger=18,000, hardCap=19,200
+			OutputLimit:  4096,
+		},
+		reply: func(call int, body map[string]any) (string, error) {
+			var allContent strings.Builder
+			if msgs, ok := body["messages"].([]any); ok {
+				for _, m := range msgs {
+					if mm, ok := m.(map[string]any); ok {
+						if c, ok := mm["content"].(string); ok {
+							allContent.WriteString(c)
+							allContent.WriteByte('\n')
+						}
+					}
+				}
+			}
+			rawStr := allContent.String()
+			switch call {
+			case 1:
+				// Turn 1 ends above triggerTokens (18,500 > 18,000, <= hardCap 19,200) with warm cache.
+				turn1Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"Turn 1 done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18500,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":17500}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 2:
+				// Turn 2 runs 10 minutes later (> 5m TTL): Step 1 MUST probe unpruned prefix so extended cache hits!
+				turn2Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"Turn 2 hit extended cache."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18600,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":18100}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 3:
+				// Turn 3 runs 30s later with slight tail drift: Step 1 MUST still probe instead of pruning index 2!
+				turn3Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"Turn 3 hit partial prefix."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18700,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":17900}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			default:
+				return "", fmt.Errorf("unexpected call %d", call)
+			}
+		},
+	}
+
+	eng := NewDefaultEngine(client)
+	eng.nowFn = func() time.Time { return now }
+
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_ext_probe",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gpt-6.2-sol",
+		History:     history,
+		UserPrompt:  "Turn 1",
+	}); err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if turn1Pruned {
+		t.Fatal("test setup bug: Turn 1 should stay unpruned so snapshot has prunedInTurn=false")
+	}
+
+	// Turn 2 (+10m, past 5m crossTurnCacheWarmTTL) with exact history replay.
+	now = now.Add(10 * time.Minute)
+	history2 := append(append([]Message(nil), history...),
+		Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Turn 1"}}},
+		Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "Turn 1 done."}}},
+	)
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_ext_probe",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gpt-6.2-sol",
+		History:     history2,
+		UserPrompt:  "Turn 2",
+	}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if turn2Pruned {
+		t.Fatal("Turn 2 Step 1 pruned before probing extended upstream prompt cache past 5m TTL")
+	}
+
+	// Turn 3 (+30s) with tail-only drift (leading prefix 0..len-2 intact, last message differs).
+	now = now.Add(30 * time.Second)
+	history3 := append(append([]Message(nil), history2...),
+		Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Turn 2 (replayed tail variant)"}}},
+		Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "Turn 2 hit extended cache."}}},
+	)
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_ext_probe",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gpt-6.2-sol",
+		History:     history3,
+		UserPrompt:  "Turn 3",
+	}); err != nil {
+		t.Fatalf("Turn 3 failed: %v", err)
+	}
+	if turn3Pruned {
+		t.Fatal("Turn 3 Step 1 pruned from early history before probing partial prefix cache on tail-only drift")
+	}
+
+	// Rejection checks for shouldProbeCrossTurnCache: system change, index-0 mutation, prunedInTurn, and confirmedColdRelay must not probe.
+	specs := []ToolSpec{{Name: "read"}}
+	fpBase := computePrefixFingerprint("ses_ext_probe", "sys-a", specs, history2, 18000)
+	fpSysChanged := computePrefixFingerprint("ses_ext_probe", "sys-b", specs, history2, 0)
+	mutHead := append([]Message(nil), history2...)
+	mutHead[0] = Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "completely different root"}}}
+	fpHeadChanged := computePrefixFingerprint("ses_ext_probe", "sys-a", specs, mutHead, 0)
+
+	warmSnap := turnContextSnapshot{prefixCacheWarm: true, lastUsage: TokenUsage{CacheRead: 18000}, lastFingerprint: fpBase}
+	if shouldProbeCrossTurnCache(warmSnap, fpBase, fpSysChanged) {
+		t.Fatal("system_changed must not trigger cross-turn cache probe")
+	}
+	if shouldProbeCrossTurnCache(warmSnap, fpBase, fpHeadChanged) {
+		t.Fatal("mutated msgs[0] must not trigger cross-turn cache probe")
+	}
+	if shouldProbeCrossTurnCache(turnContextSnapshot{prefixCacheWarm: true, prunedInTurn: true, lastFingerprint: fpBase}, fpBase, fpBase) {
+		t.Fatal("prunedInTurn snapshot must not probe unpruned prefix")
+	}
+	if shouldProbeCrossTurnCache(turnContextSnapshot{confirmedColdRelay: true, lastUsage: TokenUsage{CacheRead: 18000}, lastFingerprint: fpBase}, fpBase, fpBase) {
+		t.Fatal("confirmedColdRelay must not trigger cross-turn cache probe")
+	}
+}

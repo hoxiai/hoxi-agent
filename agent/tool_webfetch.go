@@ -200,7 +200,7 @@ func (rt *ssrfSafeRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		return nil, err
 	}
 	if !rt.allowLoopback {
-		if proxyURL, _ := http.ProxyFromEnvironment(req); proxyURL != nil {
+		if proxyURL, _ := resolveSystemProxyURL(req); proxyURL != nil {
 			// When routing via an HTTP proxy, DialContext dials the proxy rather
 			// than the target host, so validate resolved target IPs explicitly
 			// before forwarding to prevent SSRF via a proxy that reaches internal nets.
@@ -231,7 +231,7 @@ func newSSRFSafeHTTPClient(timeout time.Duration, allowLoopback bool) *http.Clie
 		},
 	}
 	proxied := &http.Transport{
-		Proxy:             http.ProxyFromEnvironment,
+		Proxy:             resolveSystemProxyURL,
 		DisableKeepAlives: true,
 		DialContext:       dialer.DialContext,
 	}

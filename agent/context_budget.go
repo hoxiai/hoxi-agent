@@ -227,6 +227,7 @@ type contextTokenTracker struct {
 	prefixCacheWarm        bool
 	avoidInPlacePrune      bool
 	awaitingCacheWarmProbe bool
+	probeCrossTurnCache    bool
 	confirmedColdRelay     bool
 	prunedInTurn           bool
 	preserveSignedThinking bool
@@ -257,18 +258,6 @@ func makeTurnContextCacheKey(cacheKey string, target llm.StreamTarget) string {
 		strings.ToLower(strings.TrimSpace(target.ProviderID)) + "\x00" +
 		strings.ToLower(strings.TrimSpace(target.ModelID)) + "\x00" +
 		string(target.Protocol)
-}
-
-func prefixHashesMatch(prev, cur [][32]byte) bool {
-	if len(prev) == 0 || len(cur) < len(prev) {
-		return false
-	}
-	for i := range prev {
-		if prev[i] != cur[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // SeedFromPriorTurn restores cross-turn tokenizer calibration, exact prefix
@@ -305,6 +294,7 @@ func (t *contextTokenTracker) SeedFromPriorTurn(
 		cur.toolsHash == prev.toolsHash &&
 		prefixHashesMatch(prev.msgHashes, cur.msgHashes)
 	if !prefixUnchanged {
+		t.probeCrossTurnCache = shouldProbeCrossTurnCache(snap, prev, cur)
 		return
 	}
 	if snap.lastPrompt > 0 {
@@ -317,6 +307,8 @@ func (t *contextTokenTracker) SeedFromPriorTurn(
 	if withinTTL && snap.prefixCacheWarm && (snap.lastUsage.CacheRead > 0 || snap.lastUsage.CacheWrite > 0) {
 		t.prefixCacheWarm = true
 		t.lastUsage = snap.lastUsage
+	} else if shouldProbeCrossTurnCache(snap, prev, cur) {
+		t.probeCrossTurnCache = true
 	}
 	if snap.prunedInTurn {
 		t.prunedInTurn = true
@@ -417,7 +409,7 @@ func (t *contextTokenTracker) InvalidateAnchor(clearCacheWarm bool) {
 	t.anchorPrompt = 0
 	t.anchorMsgCount = 0
 	if clearCacheWarm {
-		t.prefixCacheWarm, t.awaitingCacheWarmProbe = false, false
+		t.prefixCacheWarm, t.awaitingCacheWarmProbe, t.probeCrossTurnCache = false, false, false
 		t.lastPrunePlan = pruneReplayPlan{}
 	}
 }
@@ -447,7 +439,7 @@ func (t *contextTokenTracker) RebaseAfterPrune(preMsgs, postMsgs []Message, full
 	}
 	t.prunedInTurn = true
 	t.prePrunePrompt = max(t.prePrunePrompt, t.EstimateTotalTokens(preMsgs, fullSystem, toolSpecs))
-	t.prefixCacheWarm, t.awaitingCacheWarmProbe = false, false
+	t.prefixCacheWarm, t.awaitingCacheWarmProbe, t.probeCrossTurnCache = false, false, false
 	if !t.anchored {
 		return
 	}
@@ -481,6 +473,7 @@ func (t *contextTokenTracker) ObserveStep(sentMsgs []Message, fullSystem string,
 		return
 	}
 	t.lastUsage = u
+	t.probeCrossTurnCache = false
 	t.observeCacheWarmth(u, promptTokens)
 	t.anchored = true
 	t.anchorPrompt = promptTokens

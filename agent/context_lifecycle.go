@@ -81,13 +81,42 @@ func (t *contextTokenTracker) observeCacheWarmth(u TokenUsage, promptTokens int)
 	}
 }
 
+func prefixHashesMatch(prev, cur [][32]byte) bool {
+	if len(prev) == 0 || len(cur) < len(prev) {
+		return false
+	}
+	for i := range prev {
+		if prev[i] != cur[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// shouldProbeCrossTurnCache reports whether a follow-up turn's Step 1 should
+// defer in-place pruning (while within hardCapTokens) so it can probe whether
+// an extended upstream KV cache (e.g. >5m OpenAI prompt cache) or a shared
+// leading prefix (when only tail messages changed) still hits cache.
+func shouldProbeCrossTurnCache(snap turnContextSnapshot, prev, cur prefixFingerprint) bool {
+	if snap.confirmedColdRelay || snap.prunedInTurn {
+		return false
+	}
+	if !snap.prefixCacheWarm && snap.lastUsage.CacheRead <= 0 && snap.lastUsage.CacheWrite <= 0 {
+		return false
+	}
+	if cur.cacheKeyHash != prev.cacheKeyHash || cur.systemHash != prev.systemHash || cur.toolsHash != prev.toolsHash {
+		return false
+	}
+	return len(prev.msgHashes) > 0 && len(cur.msgHashes) > 0 && prev.msgHashes[0] == cur.msgHashes[0]
+}
+
 // shouldDeferPruneForWarmCache preserves strict append-only history prefixes on
 // warm prompt caches (or sessions where prior history mutation collapsed the
-// upstream cache, or a single cold-start probe step while waiting to confirm
-// implicit KV-cache warmup). Instead of mutating older tool outputs at
+// upstream cache, or a single Step 1 / cold-start probe step while waiting to
+// confirm upstream KV-cache hits). Instead of mutating older tool outputs at
 // triggerTokens and repeatedly busting implicit KV caches (such as
-// Gemini/Antigravity), the turn stays append-only until hardCapTokens triggers
-// a single cache-reusing in-place compaction.
+// Gemini/Antigravity or >5m OpenAI extended caches), the turn stays append-only
+// until hardCapTokens triggers a single cache-reusing in-place compaction.
 func (e *Engine) shouldDeferPruneForWarmCache(
 	msgs []Message,
 	fullSystem string,
@@ -106,7 +135,7 @@ func (e *Engine) shouldDeferPruneForWarmCache(
 	}
 	withinHardCap := tracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs) <= thresholds.hardCapTokens
 	if !tracker.IsPrefixCacheWarm() && !tracker.avoidInPlacePrune {
-		return tracker.awaitingCacheWarmProbe && withinHardCap
+		return (tracker.awaitingCacheWarmProbe || tracker.probeCrossTurnCache) && withinHardCap
 	}
 	if withinHardCap {
 		return true

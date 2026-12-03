@@ -22,7 +22,7 @@ var (
 	}
 
 	safeMCPProxiedTransport = &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy:               resolveSystemProxyURL,
 		DialContext:         safeMCPDialer.DialContext,
 		MaxIdleConns:        32,
 		IdleConnTimeout:     90 * time.Second,
@@ -57,7 +57,7 @@ func (rt *mcpSafeRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	if _, err := validateRemoteMCPURL(req.URL.String()); err != nil {
 		return nil, err
 	}
-	if proxyURL, _ := http.ProxyFromEnvironment(req); proxyURL != nil {
+	if proxyURL, _ := resolveSystemProxyURL(req); proxyURL != nil {
 		// When routing via an HTTP proxy, DialContext dials the proxy rather
 		// than the target host, so validate resolved target IPs explicitly
 		// before forwarding to prevent cloud-metadata SSRF through proxies.
