@@ -332,7 +332,7 @@ stepLoop:
 		}
 		maxOut := target.OutputLimit
 		if maxOut <= 0 {
-			if isOpenAIResponsesReasoningModel(target.ModelID) || target.Protocol == llm.ProtocolOpenAIResponses {
+			if isOpenAIResponsesReasoningModel(target.ModelID) {
 				maxOut = 32768
 				if target.ContextLimit > 0 && maxOut > target.ContextLimit/4 {
 					maxOut = max(8192, target.ContextLimit/4)

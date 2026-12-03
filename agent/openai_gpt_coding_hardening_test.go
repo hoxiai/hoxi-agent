@@ -104,6 +104,37 @@ func TestOpenAIEffortDefaultsClampingAndCodexSummary(t *testing.T) {
 	if codexNoneBody["reasoning"] != nil {
 		t.Fatalf("expected explicit Effort=none on Codex backend to omit reasoning, got %+v", codexNoneBody["reasoning"])
 	}
+
+	// 5. Stale persisted Variants with unsupported xhigh/low still get model-family clamped,
+	//    and variant-level "none" suppresses Codex reasoning.summary too.
+	staleO3Target := llm.StreamTarget{
+		ProviderID: "openai",
+		ModelID:    "o3",
+		BaseURL:    "https://api.openai.com/v1",
+		Variants:   map[string]any{"xhigh": map[string]any{"reasoningEffort": "xhigh"}},
+	}
+	if got := openaiReasoningEffort(ModelRequest{Target: staleO3Target, Effort: "xhigh"}); got != "high" {
+		t.Fatalf("expected stale o3 xhigh variant to clamp to high, got %q", got)
+	}
+	variantNoneReq, err := drv.BuildRequest(ModelRequest{
+		Target: llm.StreamTarget{
+			ProviderID: "openai-codex",
+			ModelID:    "gpt-6-astra",
+			BaseURL:    "https://chatgpt.com/backend-api/codex",
+			Protocol:   llm.ProtocolOpenAIResponses,
+			Variants:   map[string]any{"low": map[string]any{"reasoningEffort": "none"}},
+		},
+		Effort:   "low",
+		Messages: baseMsgs,
+	})
+	if err != nil {
+		t.Fatalf("variant none BuildRequest failed: %v", err)
+	}
+	var variantNoneBody map[string]any
+	_ = json.Unmarshal(variantNoneReq.Body, &variantNoneBody)
+	if variantNoneBody["reasoning"] != nil {
+		t.Fatalf("expected variant-level reasoningEffort=none on Codex backend to omit reasoning, got %+v", variantNoneBody["reasoning"])
+	}
 }
 
 func TestOpenAIReasoningOutputLimitAndCommentaryTruncationRecovery(t *testing.T) {
@@ -330,6 +361,18 @@ func TestExtendedRetentionAndChantingEdgeCases(t *testing.T) {
 	inlineDet.Observe("- ```foo``` is a helper function\n")
 	if inlineDet.inCodeBlock {
 		t.Fatal("inline backtick span inside list item must not latch inCodeBlock=true")
+	}
+
+	// Blockquoted ```diff fence must not close on `> - ``` ` diff lines.
+	quotedDiffDet := newStreamChantingDetector()
+	var qBuf strings.Builder
+	qBuf.WriteString("> ```diff\n> - ```\n> + ```\n")
+	for i := 0; i < 15; i++ {
+		qBuf.WriteString(">   case TokenIdentifier: return parseRepeatedExpressionNode(ctx, tok)\n")
+	}
+	qBuf.WriteString("> ```\n")
+	if hit, snippet := quotedDiffDet.Observe(qBuf.String()); hit {
+		t.Fatalf("blockquoted diff lines with backticks must not close > ```diff fence early, got %q", snippet)
 	}
 
 	// Thinking chant after commentary-only text is recoverable and preserves emitted commentary in msgs.

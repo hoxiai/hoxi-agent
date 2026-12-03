@@ -151,14 +151,14 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 	if req.MaxTokens > 0 && !codexBackend {
 		payload["max_output_tokens"] = req.MaxTokens
 	}
-	if eff := openaiReasoningEffort(req); eff != "" {
+	if eff, reasoningDisabled := resolveOpenAIReasoningEffort(req); eff != "" {
 		rMap := map[string]string{"effort": eff}
 		if codexBackend {
 			rMap["summary"] = "auto"
 		}
 		payload["reasoning"] = rMap
 		payload["include"] = []string{"reasoning.encrypted_content"}
-	} else if codexBackend && isOpenAIResponsesReasoningModel(req.Target.ModelID) && !strings.EqualFold(strings.TrimSpace(req.Effort), "none") {
+	} else if codexBackend && !reasoningDisabled && isOpenAIResponsesReasoningModel(req.Target.ModelID) {
 		payload["reasoning"] = map[string]string{"summary": "auto"}
 		payload["include"] = []string{"reasoning.encrypted_content"}
 	} else if isOpenAIResponsesReasoningModel(req.Target.ModelID) {

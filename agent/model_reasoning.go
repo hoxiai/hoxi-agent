@@ -88,11 +88,16 @@ func isKnownNonReasoningOpenAIModel(modelID string) bool {
 // and Responses payloads. Known non-reasoning models omit the field entirely;
 // when Target.Variants is populated, effort is clamped to configured variants.
 func openaiReasoningEffort(req ModelRequest) string {
+	eff, _ := resolveOpenAIReasoningEffort(req)
+	return eff
+}
+
+func resolveOpenAIReasoningEffort(req ModelRequest) (effort string, disabled bool) {
 	if req.Target.EffortBakedIn || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
-		return ""
+		return "", false
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Effort), "none") {
-		return ""
+		return "", true
 	}
 	eff := llm.NormalizeEffortName(req.Effort)
 	if eff == "" {
@@ -100,30 +105,33 @@ func openaiReasoningEffort(req ModelRequest) string {
 		// omitted; default unset effort to "medium" for OpenAI reasoning models so
 		// CLI/SDK/subagent/default-effort turns keep chain-of-thought active.
 		if !isOpenAIResponsesReasoningModel(req.Target.ModelID) || hasProxyBakedEffortSuffixForTarget(req.Target) {
-			return ""
+			return "", false
 		}
 		eff = "medium"
 	}
 	if len(req.Target.Variants) == 0 {
 		if hasProxyBakedEffortSuffixForTarget(req.Target) {
-			return ""
+			return "", false
 		}
-		return clampOpenAIReasoningEffort(req.Target, eff)
+		return clampOpenAIReasoningEffort(req.Target, eff), false
 	}
 	clamped, variant := reasoningVariantWithKeyForEffort(req.Target.Variants, eff)
 	if variant == nil {
-		return ""
+		return "", false
 	}
 	for _, key := range []string{"reasoningEffort", "reasoning_effort", "effort"} {
 		if v, _ := variant[key].(string); strings.TrimSpace(v) != "" {
 			v = strings.TrimSpace(v)
 			if strings.EqualFold(v, "none") {
-				return ""
+				return "", true
 			}
-			return v
+			if llm.NormalizeEffortName(v) != "" {
+				return clampOpenAIReasoningEffort(req.Target, v), false
+			}
+			return v, false
 		}
 	}
-	return clamped
+	return clampOpenAIReasoningEffort(req.Target, clamped), false
 }
 
 // isOpenAIResponsesReasoningModel reports whether modelID supports encrypted

@@ -22,14 +22,15 @@ var errStreamChantingLoop = errors.New("model entered a repetitive output loop")
 // substring verification. Fenced code blocks and structural divider lines are
 // ignored so legitimate formatted output never false-positives.
 type streamChantingDetector struct {
-	buf          []rune
-	stats        map[uint64][]int
-	nextScan     int
-	inCodeBlock  bool
-	lineBuf      strings.Builder
-	fenceChar    rune
-	fenceLen     int
-	fenceHasLead bool
+	buf            []rune
+	stats          map[uint64][]int
+	nextScan       int
+	inCodeBlock    bool
+	lineBuf        strings.Builder
+	fenceChar      rune
+	fenceLen       int
+	fenceQuoteLead bool
+	fenceListLead  bool
 }
 
 func newStreamChantingDetector() *streamChantingDetector {
@@ -46,7 +47,8 @@ func (d *streamChantingDetector) Reset() {
 	d.inCodeBlock = false
 	d.fenceChar = 0
 	d.fenceLen = 0
-	d.fenceHasLead = false
+	d.fenceQuoteLead = false
+	d.fenceListLead = false
 	d.lineBuf.Reset()
 }
 
@@ -101,19 +103,19 @@ func isFenceLinePrefix(line string) bool {
 	return trimmed == "```" || trimmed == "~~~"
 }
 
-func stripMarkdownFenceLead(line string) (string, bool) {
+func stripMarkdownFenceLead(line string, allowQuote, allowList bool) (string, bool, bool) {
 	s := strings.TrimSpace(line)
-	hadLead := false
+	hadQuote, hadList := false, false
 	for {
 		switch {
-		case strings.HasPrefix(s, ">"):
+		case allowQuote && strings.HasPrefix(s, ">"):
 			s = strings.TrimSpace(s[1:])
-			hadLead = true
-		case strings.HasPrefix(s, "- "), strings.HasPrefix(s, "* "), strings.HasPrefix(s, "+ "):
+			hadQuote = true
+		case allowList && (strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") || strings.HasPrefix(s, "+ ")):
 			s = strings.TrimSpace(s[2:])
-			hadLead = true
+			hadList = true
 		default:
-			return s, hadLead
+			return s, hadQuote, hadList
 		}
 	}
 }
@@ -135,7 +137,7 @@ func parseFenceRun(trimmed string) (ch rune, count int, rest string, ok bool) {
 
 func (d *streamChantingDetector) handleCompletedLine(line string) bool {
 	if !d.inCodeBlock {
-		trimmed, hadLead := stripMarkdownFenceLead(line)
+		trimmed, hadQuote, hadList := stripMarkdownFenceLead(line, true, true)
 		if ch, count, rest, ok := parseFenceRun(trimmed); ok {
 			// CommonMark: backtick fence info strings cannot contain backticks
 			// (prevents inline `- ```foo``` is a helper` from latching code mode).
@@ -143,7 +145,8 @@ func (d *streamChantingDetector) handleCompletedLine(line string) bool {
 				d.inCodeBlock = true
 				d.fenceChar = ch
 				d.fenceLen = count
-				d.fenceHasLead = hadLead
+				d.fenceQuoteLead = hadQuote
+				d.fenceListLead = hadList
 				d.resetWindow()
 				return true
 			}
@@ -155,17 +158,15 @@ func (d *streamChantingDetector) handleCompletedLine(line string) bool {
 		return false
 	}
 
-	// Only strip blockquote/list leads while closing when the opening fence had one
-	// (so `- ```go` / `+ ``` ` lines inside a top-level ```diff block stay inside).
-	candidate := strings.TrimSpace(line)
-	if d.fenceHasLead {
-		candidate, _ = stripMarkdownFenceLead(line)
-	}
+	// Only strip the specific container leads (blockquote vs list) that opened
+	// this fence so `> - ``` ` inside `> ```diff` never closes the block early.
+	candidate, _, _ := stripMarkdownFenceLead(line, d.fenceQuoteLead, d.fenceListLead)
 	if ch, count, rest, ok := parseFenceRun(candidate); ok && ch == d.fenceChar && count >= d.fenceLen && strings.TrimSpace(rest) == "" {
 		d.inCodeBlock = false
 		d.fenceChar = 0
 		d.fenceLen = 0
-		d.fenceHasLead = false
+		d.fenceQuoteLead = false
+		d.fenceListLead = false
 		d.resetWindow()
 	}
 	return true
