@@ -218,7 +218,11 @@ func (d *openaiDriver) buildChatCompletionsRequest(req ModelRequest) (llm.Stream
 
 	msgs := make([]map[string]any, 0, len(hardened)+1)
 	if fullSystem := appendSystemPromptSuffix(req.System, req.SystemSuffix); strings.TrimSpace(fullSystem) != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": fullSystem})
+		sysRole := "system"
+		if isStrictOpenAIChatHost(req.Target) && isOpenAIResponsesReasoningModel(req.Target.ModelID) {
+			sysRole = "developer"
+		}
+		msgs = append(msgs, map[string]any{"role": sysRole, "content": fullSystem})
 	}
 	for msgIdx, m := range hardened {
 		if m.Role == RoleSystem {

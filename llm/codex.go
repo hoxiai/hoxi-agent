@@ -64,7 +64,11 @@ func normalizeCodexMessageItemMap(item map[string]any) map[string]any {
 		return item
 	}
 	if textContent, isStr := item["content"].(string); isStr {
-		return BuildCodexTextMessage(role, textContent)
+		msg := BuildCodexTextMessage(role, textContent)
+		if phase, ok := item["phase"].(string); ok && strings.TrimSpace(phase) != "" {
+			msg["phase"] = strings.TrimSpace(phase)
+		}
+		return msg
 	}
 	if _, hasType := item["type"]; !hasType {
 		item["type"] = "message"

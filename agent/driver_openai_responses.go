@@ -5,93 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
-const (
-	codexTurnStateHeader   = "X-Codex-Turn-State"
-	maxCodexTurnStateBytes = 4096
-)
-
-func isValidCodexTurnState(val string) bool {
-	if val == "" || len(val) > maxCodexTurnStateBytes {
-		return false
-	}
-	for i := 0; i < len(val); i++ {
-		b := val[i]
-		if (b < 0x20 && b != '\t') || b == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-func extractCodexTurnStateHeader(h http.Header) string {
-	if h == nil {
-		return ""
-	}
-	val := strings.TrimSpace(h.Get(codexTurnStateHeader))
-	if val == "" {
-		for k, vs := range h {
-			if strings.EqualFold(k, codexTurnStateHeader) && len(vs) > 0 {
-				val = strings.TrimSpace(vs[0])
-				break
-			}
-		}
-	}
-	if !isValidCodexTurnState(val) {
-		return ""
-	}
-	return val
-}
-
-func applyCodexTurnStateHeader(req *llm.StreamHTTPRequest, turnState string) {
-	if req == nil || req.Target.Protocol != llm.ProtocolOpenAIResponses {
-		return
-	}
-	state := strings.TrimSpace(turnState)
-	if !isValidCodexTurnState(state) {
-		return
-	}
-	for k := range req.ExtraHeaders {
-		if strings.EqualFold(k, codexTurnStateHeader) {
-			return
-		}
-	}
-	headers := make(map[string]string, len(req.ExtraHeaders)+1)
-	for k, v := range req.ExtraHeaders {
-		headers[k] = v
-	}
-	headers[codexTurnStateHeader] = state
-	req.ExtraHeaders = headers
-}
-
-// openTurnStream echoes the first valid routing token only within the current
-// RunTurn and target. Attach to a per-attempt copy so retries see a token from
-// response headers even when the stream body failed to finish.
-func (e *Engine) openTurnStream(ctx context.Context, req llm.StreamHTTPRequest, state *string) (*http.Response, error) {
-	if state == nil || req.Target.Protocol != llm.ProtocolOpenAIResponses {
-		return e.stream.OpenStream(ctx, req)
-	}
-	applyCodexTurnStateHeader(&req, *state)
-	resp, err := e.stream.OpenStream(ctx, req)
-	if *state == "" && err == nil && resp != nil {
-		*state = extractCodexTurnStateHeader(resp.Header)
-	}
-	return resp, err
-}
-
-func isCodexBackendTarget(target llm.StreamTarget) bool {
-	return llm.IsCodexBackendURL(target.BaseURL)
-}
-
 func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRequest, error) {
 	codexBackend := isCodexBackendTarget(req.Target)
+	useFreeformPatch := supportsFreeformApplyPatch(req.Target) && toolSpecsContain(req.Tools, "apply_patch")
 	hardened := hardenMessagesForRequest(req.Messages, false)
 	inputItems := make([]map[string]any, 0, len(hardened))
+	customCallIDs := make(map[string]bool)
 	for _, m := range hardened {
 		if m.Role == RoleSystem {
 			continue
@@ -123,10 +47,25 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 				}
 			case ContentText:
 				if strings.TrimSpace(b.Text) != "" {
+					phase := strings.TrimSpace(b.Phase)
 					if hasUserMedia {
 						userMulti = append(userMulti, map[string]any{"type": "input_text", "text": b.Text})
 					} else if codexBackend {
-						inputItems = append(inputItems, llm.BuildCodexTextMessage(string(m.Role), b.Text))
+						msg := llm.BuildCodexTextMessage(string(m.Role), b.Text)
+						if m.Role == RoleAssistant && phase != "" {
+							msg["phase"] = phase
+						}
+						inputItems = append(inputItems, msg)
+					} else if m.Role == RoleAssistant && phase != "" {
+						inputItems = append(inputItems, map[string]any{
+							"type":  "message",
+							"role":  "assistant",
+							"phase": phase,
+							"content": []map[string]any{{
+								"type": "output_text",
+								"text": b.Text,
+							}},
+						})
 					} else {
 						inputItems = append(inputItems, map[string]any{"role": string(m.Role), "content": b.Text})
 					}
@@ -161,6 +100,13 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 					userMulti = append(userMulti, map[string]any{"type": "input_text", "text": unsupportedMediaText(b, d.Protocol())})
 				}
 			case ContentToolUse:
+				if useFreeformPatch && b.Name == "apply_patch" {
+					customCallIDs[b.ID] = true
+					inputItems = append(inputItems, map[string]any{
+						"type": "custom_tool_call", "call_id": b.ID, "name": b.Name, "input": extractFreeformApplyPatchInput(b.Input),
+					})
+					continue
+				}
 				args := strings.TrimSpace(string(b.Input))
 				if args == "" {
 					args = "{}"
@@ -169,6 +115,12 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 					"type": "function_call", "call_id": b.ID, "name": b.Name, "arguments": args,
 				})
 			case ContentToolResult:
+				if customCallIDs[b.ToolUseID] {
+					inputItems = append(inputItems, map[string]any{
+						"type": "custom_tool_call_output", "call_id": b.ToolUseID, "output": b.Text,
+					})
+					continue
+				}
 				inputItems = append(inputItems, map[string]any{
 					"type": "function_call_output", "call_id": b.ToolUseID, "output": b.Text,
 				})
@@ -211,13 +163,27 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			fn := map[string]any{"type": "function", "name": t.Name, "description": t.Description, "parameters": t.Parameters}
-			if t.Name == "call_host_tool" {
-				fn["strict"] = false
+			if useFreeformPatch && t.Name == "apply_patch" {
+				tools = append(tools, map[string]any{
+					"type":        "custom",
+					"name":        t.Name,
+					"description": t.Description,
+				})
+				continue
 			}
-			tools = append(tools, fn)
+			// Responses API defaults function tool `strict` to true, which forces
+			// optional parameters to be emitted as zero values or rejected on
+			// non-strict tool schemas (bash, read, grep, mcp_call_tool, etc.).
+			tools = append(tools, map[string]any{
+				"type":        "function",
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  t.Parameters,
+				"strict":      false,
+			})
 		}
 		payload["tools"] = tools
+		payload["parallel_tool_calls"] = true
 	}
 	if codexBackend {
 		llm.NormalizeCodexResponsesMap(payload)
@@ -236,9 +202,12 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		args   strings.Builder
 	}
 	calls := make(map[string]*respCall)
+	customCalls := make(map[string]*respCall)
 	emittedCalls := make(map[string]bool)
 	emittedReasoningSig := make(map[string]bool)
 	streamedTextByItem := make(map[string]*strings.Builder)
+	itemPhase := make(map[string]string)
+	textBlockByItem := make(map[string]int)
 	var totalStreamedText strings.Builder
 	var sawDeltaWithoutItemID bool
 	var terminal bool
@@ -249,6 +218,9 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 	hasReasoningDelta := false
 	needReasoningBreak := false
 	lastSummaryIdx := -1
+	textBlockIdx := 0
+	activeTextItemID := ""
+	activeTextBlockIdx := 0
 	ensureReasoningBlock := func() {
 		if reasoningActive {
 			return
@@ -268,6 +240,61 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		hasReasoningDelta = false
 		needReasoningBreak = false
 		lastSummaryIdx = -1
+	}
+	sealActiveTextBlock := func() {
+		if activeTextBlockIdx == 0 {
+			return
+		}
+		emit(StreamEvent{Kind: EventTextEnd, BlockIndex: activeTextBlockIdx, Phase: itemPhase[activeTextItemID]})
+		activeTextBlockIdx = 0
+		activeTextItemID = ""
+	}
+	ensureTextBlock := func(itemID, phase string) int {
+		phase = strings.TrimSpace(phase)
+		if itemID != "" {
+			if phase != "" {
+				itemPhase[itemID] = phase
+			}
+			if idx := textBlockByItem[itemID]; idx > 0 {
+				activeTextItemID = itemID
+				activeTextBlockIdx = idx
+				return idx
+			}
+			if activeTextBlockIdx > 0 && activeTextItemID != itemID {
+				sealActiveTextBlock()
+			}
+			textBlockIdx++
+			textBlockByItem[itemID] = textBlockIdx
+			activeTextItemID = itemID
+			activeTextBlockIdx = textBlockIdx
+			return textBlockIdx
+		}
+		if activeTextBlockIdx == 0 {
+			textBlockIdx++
+			activeTextBlockIdx = textBlockIdx
+			activeTextItemID = ""
+		}
+		return activeTextBlockIdx
+	}
+	sealTextBlockForItem := func(itemID, phase string) {
+		phase = strings.TrimSpace(phase)
+		if itemID != "" && phase != "" {
+			itemPhase[itemID] = phase
+		}
+		idx := activeTextBlockIdx
+		if itemID != "" {
+			idx = textBlockByItem[itemID]
+			if phase == "" {
+				phase = itemPhase[itemID]
+			}
+		}
+		if idx > 0 {
+			emit(StreamEvent{Kind: EventTextEnd, BlockIndex: idx, Phase: phase})
+		}
+		if idx > 0 && idx == activeTextBlockIdx {
+			activeTextBlockIdx = 0
+			activeTextItemID = ""
+		}
 	}
 
 	emitFunctionCallItem := func(item map[string]any, allowIncomplete bool) error {
@@ -306,10 +333,58 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 			emit(StreamEvent{Kind: EventTruncatedTool})
 			return nil
 		}
+		sealActiveTextBlock()
+		sealReasoningBlock()
 		emittedCalls[callID] = true
 		emit(StreamEvent{
 			Kind:     EventToolCallReady,
 			ToolCall: &ToolCall{ID: callID, Name: name, Input: cleanedArgs},
+		})
+		return nil
+	}
+
+	emitCustomToolCallItem := func(item map[string]any, allowIncomplete bool) error {
+		itemID, _ := item["id"].(string)
+		callID, _ := item["call_id"].(string)
+		name, _ := item["name"].(string)
+		inputStr, _ := item["input"].(string)
+		itemIncomplete := allowIncomplete || item["status"] == "incomplete"
+		if c := customCalls[itemID]; c != nil {
+			if inputStr == "" {
+				inputStr = c.args.String()
+			}
+			if callID == "" {
+				callID = c.callID
+			}
+			if name == "" {
+				name = c.name
+			}
+			delete(customCalls, itemID)
+		}
+		if callID == "" || name == "" {
+			if itemIncomplete {
+				emit(StreamEvent{Kind: EventTruncatedTool})
+				return nil
+			}
+			return fmt.Errorf("incomplete responses custom tool call identity: %w", ErrIncompleteStream)
+		}
+		if emittedCalls[callID] {
+			return nil
+		}
+		if itemIncomplete && strings.TrimSpace(inputStr) == "" {
+			emit(StreamEvent{Kind: EventTruncatedTool})
+			return nil
+		}
+		wrapped, wErr := wrapCustomToolCallInput(name, inputStr)
+		if wErr != nil {
+			return wErr
+		}
+		sealActiveTextBlock()
+		sealReasoningBlock()
+		emittedCalls[callID] = true
+		emit(StreamEvent{
+			Kind:     EventToolCallReady,
+			ToolCall: &ToolCall{ID: callID, Name: name, Input: wrapped},
 		})
 		return nil
 	}
@@ -333,7 +408,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		case "response.output_text.delta":
 			if d, _ := raw["delta"].(string); d != "" {
 				sealReasoningBlock()
-				if itemID, _ := raw["item_id"].(string); itemID != "" {
+				itemID, _ := raw["item_id"].(string)
+				if itemID != "" {
 					sb := streamedTextByItem[itemID]
 					if sb == nil {
 						sb = &strings.Builder{}
@@ -343,10 +419,12 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 				} else {
 					sawDeltaWithoutItemID = true
 				}
+				blkIdx := ensureTextBlock(itemID, itemPhase[itemID])
 				totalStreamedText.WriteString(d)
-				emit(StreamEvent{Kind: EventTextDelta, Delta: d})
+				emit(StreamEvent{Kind: EventTextDelta, BlockIndex: blkIdx, Delta: d, Phase: itemPhase[itemID]})
 			}
 		case "response.reasoning_summary_part.added":
+			sealActiveTextBlock()
 			ensureReasoningBlock()
 			if hasReasoningDelta {
 				needReasoningBreak = true
@@ -356,6 +434,7 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 			}
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			if d, _ := raw["delta"].(string); d != "" {
+				sealActiveTextBlock()
 				ensureReasoningBlock()
 				if eventType == "response.reasoning_summary_text.delta" {
 					if _, ok := raw["summary_index"]; ok {
@@ -376,16 +455,36 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		case "response.output_item.added":
 			if item, ok := raw["item"].(map[string]any); ok {
 				switch item["type"] {
+				case "message":
+					sealReasoningBlock()
+					itemID, _ := item["id"].(string)
+					if phase, _ := item["phase"].(string); strings.TrimSpace(phase) != "" && itemID != "" {
+						itemPhase[itemID] = strings.TrimSpace(phase)
+					}
+					if activeTextBlockIdx > 0 && itemID != "" && activeTextItemID != itemID {
+						sealActiveTextBlock()
+					}
 				case "reasoning":
+					sealActiveTextBlock()
 					sealReasoningBlock()
 					ensureReasoningBlock()
 				case "function_call":
+					sealActiveTextBlock()
 					sealReasoningBlock()
 					itemID, _ := item["id"].(string)
 					callID, _ := item["call_id"].(string)
 					name, _ := item["name"].(string)
 					if itemID != "" {
 						calls[itemID] = &respCall{callID: callID, name: name}
+					}
+				case "custom_tool_call":
+					sealActiveTextBlock()
+					sealReasoningBlock()
+					itemID, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					name, _ := item["name"].(string)
+					if itemID != "" {
+						customCalls[itemID] = &respCall{callID: callID, name: name}
 					}
 				}
 			}
@@ -396,12 +495,23 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 					c.args.WriteString(d)
 				}
 			}
+		case "response.custom_tool_call_input.delta":
+			itemID, _ := raw["item_id"].(string)
+			if c := customCalls[itemID]; c != nil {
+				if d, _ := raw["delta"].(string); d != "" {
+					c.args.WriteString(d)
+				}
+			}
 		case "response.output_item.done":
 			item, ok := raw["item"].(map[string]any)
 			if !ok {
 				return nil
 			}
 			switch item["type"] {
+			case "message":
+				itemID, _ := item["id"].(string)
+				phase, _ := item["phase"].(string)
+				sealTextBlockForItem(itemID, phase)
 			case "reasoning":
 				if enc, _ := item["encrypted_content"].(string); enc != "" {
 					ensureReasoningBlock()
@@ -411,6 +521,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 				sealReasoningBlock()
 			case "function_call":
 				return emitFunctionCallItem(item, false)
+			case "custom_tool_call":
+				return emitCustomToolCallItem(item, false)
 			}
 		case "response.completed", "response.incomplete":
 			terminal = true
@@ -443,9 +555,14 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 							if err := emitFunctionCallItem(item, incomplete); err != nil {
 								return err
 							}
+						case "custom_tool_call":
+							if err := emitCustomToolCallItem(item, incomplete); err != nil {
+								return err
+							}
 						case "reasoning":
 							enc, _ := item["encrypted_content"].(string)
 							if enc != "" && !emittedReasoningSig[enc] {
+								sealActiveTextBlock()
 								sealReasoningBlock()
 								ensureReasoningBlock()
 								if summaries, ok := item["summary"].([]any); ok {
@@ -467,6 +584,13 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 							}
 						case "message":
 							itemID, _ := item["id"].(string)
+							phase, _ := item["phase"].(string)
+							phase = strings.TrimSpace(phase)
+							if itemID != "" && phase != "" {
+								itemPhase[itemID] = phase
+							} else if itemID != "" && phase == "" {
+								phase = itemPhase[itemID]
+							}
 							var fullText strings.Builder
 							if content, ok := item["content"].([]any); ok {
 								for _, rawBlk := range content {
@@ -499,6 +623,7 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 							if strings.HasPrefix(completed, streamedSoFar) {
 								if rem := strings.TrimPrefix(completed, streamedSoFar); rem != "" {
 									sealReasoningBlock()
+									blkIdx := ensureTextBlock(itemID, phase)
 									if itemID != "" {
 										sb := streamedTextByItem[itemID]
 										if sb == nil {
@@ -508,7 +633,14 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 										sb.WriteString(rem)
 									}
 									totalStreamedText.WriteString(rem)
-									emit(StreamEvent{Kind: EventTextDelta, Delta: rem})
+									emit(StreamEvent{Kind: EventTextDelta, BlockIndex: blkIdx, Delta: rem, Phase: phase})
+								}
+							}
+							if phase != "" {
+								if itemID != "" && textBlockByItem[itemID] > 0 {
+									sealTextBlockForItem(itemID, phase)
+								} else if textBlockIdx > 0 && (itemID == "" || sawDeltaWithoutItemID) {
+									emit(StreamEvent{Kind: EventTextEnd, BlockIndex: textBlockIdx, Phase: phase})
 								}
 							}
 						}
@@ -554,8 +686,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 	if !terminal {
 		return ErrIncompleteStream
 	}
-	// Any buffered function_call that never reached output_item.done without length truncation is corrupt.
-	if len(calls) > 0 {
+	// Any buffered function_call or custom_tool_call that never reached output_item.done without length truncation is corrupt.
+	if len(calls) > 0 || len(customCalls) > 0 {
 		if !incomplete {
 			return fmt.Errorf("unfinished responses tool call stream: %w", ErrIncompleteStream)
 		}

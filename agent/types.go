@@ -33,6 +33,7 @@ const (
 type ContentBlock struct {
 	Type      ContentType     `json:"type"`
 	Text      string          `json:"text,omitempty"`
+	Phase     string          `json:"phase,omitempty"`
 	MimeType  string          `json:"mime_type,omitempty"`
 	Data      string          `json:"data,omitempty"`
 	Filename  string          `json:"filename,omitempty"`
@@ -55,10 +56,11 @@ type Message struct {
 
 // ToolCall represents a single model-requested tool invocation.
 type ToolCall struct {
-	ID        string
-	Name      string
-	Input     json.RawMessage
-	Signature string
+	ID         string
+	Name       string
+	Input      json.RawMessage
+	Signature  string
+	BlockOrder int
 }
 
 // ToolSpec describes a tool exposed to the LLM.
@@ -77,6 +79,7 @@ type StreamEventKind string
 
 const (
 	EventTextDelta        StreamEventKind = "text_delta"
+	EventTextEnd          StreamEventKind = "text_end"
 	EventThinkingDelta    StreamEventKind = "thinking_delta"
 	EventThinkingEnd      StreamEventKind = "thinking_end"
 	EventRedactedThinking StreamEventKind = "redacted_thinking"
@@ -92,6 +95,7 @@ type StreamEvent struct {
 	Kind       StreamEventKind
 	BlockIndex int
 	Delta      string
+	Phase      string
 	ToolCall   *ToolCall
 	Usage      *TokenUsage
 	Finish     string

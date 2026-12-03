@@ -10,8 +10,24 @@ import (
 
 var (
 	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
-	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5)(?:$|[._:-])`)
+	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5|gpt-[567](?:\.\d+)?-chat)(?:$|[._:-])`)
+	proxyBakedEffortSuffixRe        = regexp.MustCompile(`(?i)-(?:low|medium|high|xhigh|max)$`)
 )
+
+func hasProxyBakedEffortSuffixForTarget(target llm.StreamTarget) bool {
+	if isOfficialOpenAIResponsesHost(target) || isCodexBackendTarget(target) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(target.ModelID))
+	if !proxyBakedEffortSuffixRe.MatchString(lower) {
+		return false
+	}
+	// Real upstream models whose names end in "-max" (not a proxy effort tier).
+	if strings.HasSuffix(lower, "-codex-max") || (strings.Contains(lower, "qwen") && strings.HasSuffix(lower, "-max")) {
+		return false
+	}
+	return true
+}
 
 // isKnownNonReasoningOpenAIModel reports whether modelID belongs to an OpenAI
 // chat family (e.g. gpt-4o, gpt-4.1-mini, gpt-4.1-nano) that rejects
@@ -29,10 +45,13 @@ func isKnownNonReasoningOpenAIModel(modelID string) bool {
 // when Target.Variants is populated, effort is clamped to configured variants.
 func openaiReasoningEffort(req ModelRequest) string {
 	eff := llm.NormalizeEffortName(req.Effort)
-	if eff == "" || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
+	if eff == "" || req.Target.EffortBakedIn || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
 		return ""
 	}
 	if len(req.Target.Variants) == 0 {
+		if hasProxyBakedEffortSuffixForTarget(req.Target) {
+			return ""
+		}
 		return eff
 	}
 	clamped, variant := reasoningVariantWithKey(req)
@@ -55,7 +74,7 @@ func openaiReasoningEffort(req ModelRequest) string {
 // reasoning persistence on stateless (store=false) OpenAI Responses requests.
 func isOpenAIResponsesReasoningModel(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
-	if lower == "" || strings.Contains(lower, "gpt-oss") || strings.Contains(lower, "oss-") {
+	if lower == "" || strings.Contains(lower, "gpt-oss") || strings.Contains(lower, "oss-") || isKnownNonReasoningOpenAIModel(lower) {
 		return false
 	}
 	return openAIResponsesReasoningModelRe.MatchString(lower)

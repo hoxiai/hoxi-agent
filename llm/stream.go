@@ -126,6 +126,10 @@ type StreamTarget struct {
 	// Variants contains credential-free model options shared with the OpenCode
 	// configuration (thinking budgets, adaptive effort, and Gemini thinking levels).
 	Variants map[string]any
+	// EffortBakedIn marks proxy model aliases whose reasoning tier is already
+	// encoded in the model ID (e.g. gpt-5-high, gpt-6-xhigh) so drivers omit
+	// duplicate reasoning.effort / reasoning_effort parameters.
+	EffortBakedIn bool
 	// FallbackOpenAI marks a promoted target on an OpenAI-compatible gateway
 	// (Claude -> /v1/messages or OpenAI/Codex -> /v1/responses) so unsupported
 	// endpoint errors (404/405/501) fall back cleanly to /v1/chat/completions.

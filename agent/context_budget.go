@@ -229,6 +229,7 @@ type contextTokenTracker struct {
 	awaitingCacheWarmProbe bool
 	confirmedColdRelay     bool
 	prunedInTurn           bool
+	preserveSignedThinking bool
 	prePrunePrompt         int
 	lastPrunePlan          pruneReplayPlan
 	lastUsage              TokenUsage
@@ -369,7 +370,7 @@ func (t *contextTokenTracker) SeedFromPriorTurnWithPrune(
 		}
 	}
 	baseTotal := max(t.EstimateTotalTokens(prefix, fullSystem, toolSpecs), snap.prePrunePrompt)
-	cand, changed := pruneMeasuredToolResults(prefix, fullSystem, worktreeDir, thresholds, baseTotal, t.Scale())
+	cand, changed, _ := pruneMeasuredToolResultsWithPlanPolicy(prefix, fullSystem, worktreeDir, thresholds, baseTotal, t.Scale(), t.preserveSignedThinking)
 	if restored, ok := tryAdopt(cand, changed); ok {
 		return restored
 	}
@@ -566,7 +567,8 @@ func pruneOldToolResultsWithBudget(
 		return msgs, false
 	}
 	baseTotal := tracker.EstimateTotalTokens(msgs, fullSystem, toolSpecs)
-	out, changed, plan := pruneMeasuredToolResultsWithPlan(msgs, fullSystem, worktreeDir, thresholds, baseTotal, tracker.Scale())
+	preserve := tracker != nil && tracker.preserveSignedThinking
+	out, changed, plan := pruneMeasuredToolResultsWithPlanPolicy(msgs, fullSystem, worktreeDir, thresholds, baseTotal, tracker.Scale(), preserve)
 	if changed && plan.active && tracker != nil {
 		tracker.lastPrunePlan = plan
 	}
@@ -575,11 +577,11 @@ func pruneOldToolResultsWithBudget(
 
 // Apply the same pruning and signature invalidation to live and replayed prefixes.
 func pruneMeasuredToolResults(msgs []Message, fullSystem, worktreeDir string, thresholds turnContextThresholds, baseTotal int, scale float64) ([]Message, bool) {
-	out, changed, _ := pruneMeasuredToolResultsWithPlan(msgs, fullSystem, worktreeDir, thresholds, baseTotal, scale)
+	out, changed, _ := pruneMeasuredToolResultsWithPlanPolicy(msgs, fullSystem, worktreeDir, thresholds, baseTotal, scale, false)
 	return out, changed
 }
 
-func pruneMeasuredToolResultsWithPlan(msgs []Message, fullSystem, worktreeDir string, thresholds turnContextThresholds, baseTotal int, scale float64) ([]Message, bool, pruneReplayPlan) {
+func pruneMeasuredToolResultsWithPlanPolicy(msgs []Message, fullSystem, worktreeDir string, thresholds turnContextThresholds, baseTotal int, scale float64, preserveSigned bool) ([]Message, bool, pruneReplayPlan) {
 	baseHeuristic := estimateTokens(msgs, fullSystem)
 	measure := func(cand []Message) int {
 		if len(cand) == len(msgs) && len(cand) > 0 && &cand[0] == &msgs[0] {
@@ -601,7 +603,8 @@ func pruneMeasuredToolResultsWithPlan(msgs []Message, fullSystem, worktreeDir st
 		thresholds.hardCapTokens,
 		measure,
 	)
-	out := stripPrefixInvalidatedHistoricalThinking(msgs, pruned)
+	plan.preserveSignedThinking = preserveSigned
+	out := stripPrefixInvalidatedHistoricalThinkingWithPolicy(msgs, pruned, preserveSigned)
 	return out, messagesSliceMutated(msgs, out), plan
 }
 
@@ -685,7 +688,7 @@ func computePrefixFingerprint(cacheKey, fullSystem string, toolSpecs []ToolSpec,
 			}
 			mh.Write([]byte(b.Type))
 			mh.Write([]byte{0})
-			for _, part := range []string{b.ID, b.Name, b.ToolUseID, b.Text, b.Signature, b.MimeType, b.Filename} {
+			for _, part := range []string{b.ID, b.Name, b.ToolUseID, b.Text, b.Phase, b.Signature, b.MimeType, b.Filename} {
 				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(part)))
 				mh.Write(lenBuf[:])
 				mh.Write([]byte(part))

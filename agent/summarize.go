@@ -159,11 +159,14 @@ func splitSummaryTranscript(text string, maxBytes int) []string {
 }
 
 func summarizeEffortForTarget(target llm.StreamTarget) string {
-	if isKnownNonReasoningOpenAIModel(target.ModelID) {
+	if target.EffortBakedIn || (len(target.Variants) == 0 && hasProxyBakedEffortSuffixForTarget(target)) || isKnownNonReasoningOpenAIModel(target.ModelID) {
 		return ""
 	}
 	if (target.Protocol == llm.ProtocolAnthropic || target.Protocol == llm.ProtocolGoogle) && len(target.Variants) == 0 {
 		return ""
+	}
+	if isOpenAIResponsesReasoningModel(target.ModelID) {
+		return "medium"
 	}
 	return "low"
 }

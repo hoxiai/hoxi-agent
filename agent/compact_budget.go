@@ -79,10 +79,11 @@ func pruneOldToolResultsInWorkspace(msgs []Message, system, worktreeDir string, 
 }
 
 type pruneReplayPlan struct {
-	active      bool
-	cutoff      int
-	minToolLen  int
-	richPreview bool
+	active                 bool
+	cutoff                 int
+	minToolLen             int
+	richPreview            bool
+	preserveSignedThinking bool
 }
 
 func pruneOldToolResultsCore(
@@ -171,7 +172,7 @@ func replayPrunePlan(msgs []Message, system, worktreeDir string, plan pruneRepla
 		effectiveRoot = extractWorkspaceRootFromSystem(system)
 	}
 	pruned := pruneToolOutputsBeforeWithNorm(base, plan.cutoff, plan.minToolLen, plan.richPreview, newPrunePathNormalizer(effectiveRoot))
-	out := stripPrefixInvalidatedHistoricalThinking(msgs, pruned)
+	out := stripPrefixInvalidatedHistoricalThinkingWithPolicy(msgs, pruned, plan.preserveSignedThinking)
 	return out, messagesSliceMutated(msgs, out)
 }
 

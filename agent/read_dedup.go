@@ -24,6 +24,12 @@ const (
 	// reference notice saves negligible tokens.
 	minUnchangedReadDedupBytes = 600
 
+	// unchangedReadRecencyWindowMsgs limits unchanged-read deduplication to reads
+	// still near the active attention window (~6 tool exchanges). In longer
+	// sessions, allowing a direct re-read avoids forcing models (especially GPT
+	// reasoning models) to attend across dozens of turns before editing.
+	unchangedReadRecencyWindowMsgs = 12
+
 	unchangedReadNoticePrefix = "[unchanged since earlier read in this context]"
 )
 
@@ -203,8 +209,9 @@ func tryBuildUnchangedReadNotice(
 	// Older Gemini transcripts can reuse a call ID on the next model step.
 	// Pair each result with its pending request before considering its text.
 	pending := make(map[string]pendingKind)
-	var matched, latestWasNotice bool
-	for _, msg := range visible {
+	lastMatchedIdx := -1
+	var latestWasNotice bool
+	for msgIdx, msg := range visible {
 		for _, b := range msg.Content {
 			switch {
 			case msg.Role == RoleAssistant && b.Type == ContentToolUse && b.ID != "":
@@ -235,16 +242,18 @@ func tryBuildUnchangedReadNotice(
 				if kind == pendingRead {
 					latestWasNotice = strings.HasPrefix(b.Text, unchangedReadNoticePrefix)
 				}
-				if !matched && !strings.HasPrefix(b.Text, unchangedReadNoticePrefix) && !strings.HasPrefix(b.Text, "[tool output pruned:") {
+				if !strings.HasPrefix(b.Text, unchangedReadNoticePrefix) && !strings.HasPrefix(b.Text, "[tool output pruned:") {
 					if kind == pendingIndexAnyPath && !codeIndexOutputMatchesTarget(worktreeDir, targetKey, b.Text) {
 						continue
 					}
-					matched = containsExactLineBlock(b.Text, renderedLines)
+					if containsExactLineBlock(b.Text, renderedLines) {
+						lastMatchedIdx = msgIdx
+					}
 				}
 			}
 		}
 	}
-	if !matched || latestWasNotice {
+	if lastMatchedIdx < 0 || latestWasNotice || len(visible)-1-lastMatchedIdx >= unchangedReadRecencyWindowMsgs {
 		return "", false
 	}
 	sum := sha256.Sum256(raw)

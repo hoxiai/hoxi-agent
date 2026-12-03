@@ -73,6 +73,7 @@ func (e *Engine) noteEmptyReply(ctx context.Context, target llm.StreamTarget, la
 type thinkSegment struct {
 	id              string
 	blockIdx        int
+	order           int
 	text            strings.Builder
 	sig             strings.Builder
 	redacted        string
@@ -83,15 +84,27 @@ type thinkSegment struct {
 }
 
 type textSegment struct {
-	id      string
-	text    strings.Builder
-	started bool
-	sealed  bool
+	id           string
+	blockIdx     int
+	order        int
+	text         strings.Builder
+	phase        string
+	emittedPhase string
+	started      bool
+	sealed       bool
 }
 
+type orderedSegKind uint8
+
+const (
+	orderedSegThink orderedSegKind = iota
+	orderedSegText
+	orderedSegTool
+)
+
 type orderedSegRef struct {
-	isThink bool
-	idx     int
+	kind orderedSegKind
+	idx  int
 }
 
 func (e *Engine) reportStreamOutcome(ctx context.Context, target llm.StreamTarget, latency time.Duration, streamErr error) {
@@ -149,6 +162,12 @@ func collectStepStream(
 		if seg.redacted != "" {
 			meta = map[string]any{"redactedData": seg.redacted}
 		}
+		if seg.order > 0 {
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			meta["blockOrder"] = seg.order
+		}
 		sigStr := seg.sig.String()
 		emit(EngineEvent{
 			Kind:      EngineThinkingEnd,
@@ -173,20 +192,37 @@ func collectStepStream(
 		activeThink = nil
 	}
 
+	emitTextEnd := func(seg *textSegment) {
+		if seg == nil || !seg.started {
+			return
+		}
+		var meta map[string]any
+		if seg.phase != "" {
+			meta = map[string]any{"phase": seg.phase}
+		}
+		if seg.order > 0 {
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			meta["blockOrder"] = seg.order
+		}
+		emit(EngineEvent{
+			Kind:     EngineTextEnd,
+			Step:     step,
+			PartID:   seg.id,
+			Text:     seg.text.String(),
+			Metadata: meta,
+		})
+		seg.emittedPhase = seg.phase
+	}
+
 	sealActiveText := func() {
 		if activeText == nil {
 			return
 		}
 		if !activeText.sealed {
 			activeText.sealed = true
-			if activeText.started {
-				emit(EngineEvent{
-					Kind:   EngineTextEnd,
-					Step:   step,
-					PartID: activeText.id,
-					Text:   activeText.text.String(),
-				})
-			}
+			emitTextEnd(activeText)
 		}
 		activeText = nil
 	}
@@ -205,7 +241,39 @@ func collectStepStream(
 		}
 		idx := len(thinkSegs)
 		thinkSegs = append(thinkSegs, seg)
-		ordered = append(ordered, orderedSegRef{isThink: true, idx: idx})
+		ordered = append(ordered, orderedSegRef{kind: orderedSegThink, idx: idx})
+		seg.order = len(ordered)
+		return seg
+	}
+
+	findTextSeg := func(blockIdx int) *textSegment {
+		if blockIdx > 0 {
+			for _, seg := range textSegs {
+				if seg.blockIdx == blockIdx {
+					return seg
+				}
+			}
+			return nil
+		}
+		return activeText
+	}
+
+	findOrCreateTextSeg := func(blockIdx int) *textSegment {
+		if blockIdx > 0 {
+			for _, seg := range textSegs {
+				if seg.blockIdx == blockIdx {
+					return seg
+				}
+			}
+		}
+		seg := &textSegment{
+			id:       nextPartID("text"),
+			blockIdx: blockIdx,
+		}
+		idx := len(textSegs)
+		textSegs = append(textSegs, seg)
+		ordered = append(ordered, orderedSegRef{kind: orderedSegText, idx: idx})
+		seg.order = len(ordered)
 		return seg
 	}
 
@@ -217,11 +285,12 @@ func collectStepStream(
 			}
 			res.emittedVisible = true
 			sealActiveText()
-			if activeThink != nil && se.BlockIndex > 0 && activeThink.blockIdx > 0 && se.BlockIndex != activeThink.blockIdx {
+			if activeThink != nil && se.BlockIndex > 0 && activeThink.blockIdx != se.BlockIndex {
 				sealActiveThink()
 			}
 			if activeThink == nil {
 				activeThink = findOrCreateThinkSeg(se.BlockIndex)
+				activeThink.sealed = false
 			}
 			if !activeThink.started {
 				activeThink.started = true
@@ -278,13 +347,19 @@ func collectStepStream(
 			}
 			res.emittedVisible = true
 			sealActiveThink()
+			if activeText != nil && se.BlockIndex > 0 && activeText.blockIdx != se.BlockIndex {
+				sealActiveText()
+			}
 			if activeText == nil {
-				seg := &textSegment{id: nextPartID("text"), started: true}
-				idx := len(textSegs)
-				textSegs = append(textSegs, seg)
-				ordered = append(ordered, orderedSegRef{isThink: false, idx: idx})
-				activeText = seg
-				emit(EngineEvent{Kind: EngineTextStart, Step: step, PartID: seg.id})
+				activeText = findOrCreateTextSeg(se.BlockIndex)
+				activeText.sealed = false
+			}
+			if se.Phase != "" {
+				activeText.phase = se.Phase
+			}
+			if !activeText.started {
+				activeText.started = true
+				emit(EngineEvent{Kind: EngineTextStart, Step: step, PartID: activeText.id})
 			}
 			activeText.text.WriteString(se.Delta)
 			res.visibleTextLen += len(se.Delta)
@@ -293,11 +368,30 @@ func collectStepStream(
 				abortChant(false, snippet)
 			}
 
+		case EventTextEnd:
+			seg := findTextSeg(se.BlockIndex)
+			if seg != nil {
+				if se.Phase != "" {
+					seg.phase = se.Phase
+				}
+				if activeText == seg {
+					sealActiveText()
+				} else if seg.sealed && seg.started && seg.phase != seg.emittedPhase {
+					emitTextEnd(seg)
+				}
+			}
+
 		case EventToolCallReady:
 			thinkChant.Reset()
 			textChant.Reset()
 			if se.ToolCall != nil {
-				res.toolCalls = append(res.toolCalls, *se.ToolCall)
+				sealActiveThink()
+				sealActiveText()
+				idx := len(res.toolCalls)
+				tc := *se.ToolCall
+				ordered = append(ordered, orderedSegRef{kind: orderedSegTool, idx: idx})
+				tc.BlockOrder = len(ordered)
+				res.toolCalls = append(res.toolCalls, tc)
 			}
 
 		case EventTruncatedTool:
@@ -329,8 +423,15 @@ func collectStepStream(
 		}
 	}
 
+	for _, seg := range textSegs {
+		if seg.sealed && seg.started && seg.phase != seg.emittedPhase {
+			emitTextEnd(seg)
+		}
+	}
+
 	for _, ref := range ordered {
-		if ref.isThink {
+		switch ref.kind {
+		case orderedSegThink:
 			seg := thinkSegs[ref.idx]
 			txt := seg.text.String()
 			sig := seg.sig.String()
@@ -342,24 +443,25 @@ func collectStepStream(
 					Data:      seg.redacted,
 				})
 			}
-		} else {
+		case orderedSegText:
 			seg := textSegs[ref.idx]
 			if txt := seg.text.String(); txt != "" {
 				res.asstBlocks = append(res.asstBlocks, ContentBlock{
-					Type: ContentText,
-					Text: txt,
+					Type:  ContentText,
+					Text:  txt,
+					Phase: seg.phase,
 				})
 			}
+		case orderedSegTool:
+			tc := res.toolCalls[ref.idx]
+			res.asstBlocks = append(res.asstBlocks, ContentBlock{
+				Type:      ContentToolUse,
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Input:     tc.Input,
+				Signature: tc.Signature,
+			})
 		}
-	}
-	for _, tc := range res.toolCalls {
-		res.asstBlocks = append(res.asstBlocks, ContentBlock{
-			Type:      ContentToolUse,
-			ID:        tc.ID,
-			Name:      tc.Name,
-			Input:     tc.Input,
-			Signature: tc.Signature,
-		})
 	}
 	if res.chantingLoop {
 		return res, fmt.Errorf("%w: %q", errStreamChantingLoop, res.chantingSnippet)
@@ -372,16 +474,27 @@ func isUnsupportedPromotedProtocolEndpoint(proto llm.StreamProtocol, err error) 
 	if !errors.As(err, &httpErr) || httpErr == nil {
 		return false
 	}
-	if httpErr.StatusCode == http.StatusNotFound ||
-		httpErr.StatusCode == http.StatusMethodNotAllowed ||
+	if httpErr.StatusCode == http.StatusMethodNotAllowed ||
 		httpErr.StatusCode == http.StatusNotImplemented {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(httpErr.Message))
+	if httpErr.StatusCode == http.StatusNotFound {
+		// Resource-level 404s prove the promoted endpoint exists (missing item ID
+		// or unknown model); never downgrade an active /v1/responses turn on them.
+		if strings.Contains(lower, "item with id ") ||
+			strings.Contains(lower, "items are not persisted") ||
+			strings.Contains(lower, "model_not_found") ||
+			strings.Contains(lower, "model not found") ||
+			(strings.Contains(lower, "the model ") && strings.Contains(lower, "does not exist")) {
+			return false
+		}
 		return true
 	}
 	if proto != llm.ProtocolOpenAIResponses ||
 		(httpErr.StatusCode != http.StatusBadRequest && httpErr.StatusCode != http.StatusUnprocessableEntity) {
 		return false
 	}
-	lower := strings.ToLower(strings.TrimSpace(httpErr.Message))
 	if !strings.Contains(lower, "responses") && !strings.Contains(lower, "endpoint") && !strings.Contains(lower, "path") && !strings.Contains(lower, "route") {
 		return false
 	}
@@ -410,7 +523,8 @@ func (e *Engine) applyCompactWithBudget(
 	}
 	if e.compact != nil {
 		compacted = e.compact(msgs, fullSystem, compactLimit)
-		out := stripPrefixInvalidatedHistoricalThinking(msgs, compacted)
+		preserveSigned := tracker != nil && tracker.preserveSignedThinking
+		out := stripPrefixInvalidatedHistoricalThinkingWithPolicy(msgs, compacted, preserveSigned)
 		return out, messagesSliceMutated(msgs, out)
 	}
 	return msgs, false
@@ -460,9 +574,9 @@ func messageBlocksIdentical(a, b Message) bool {
 	}
 	for i := range a.Content {
 		ca, cb := a.Content[i], b.Content[i]
-		if ca.Type != cb.Type || ca.Text != cb.Text || ca.Signature != cb.Signature ||
-			ca.Data != cb.Data || ca.ID != cb.ID || ca.Name != cb.Name ||
-			ca.ToolUseID != cb.ToolUseID || ca.IsError != cb.IsError ||
+		if ca.Type != cb.Type || ca.Text != cb.Text || ca.Phase != cb.Phase ||
+			ca.Signature != cb.Signature || ca.Data != cb.Data || ca.ID != cb.ID ||
+			ca.Name != cb.Name || ca.ToolUseID != cb.ToolUseID || ca.IsError != cb.IsError ||
 			string(ca.Input) != string(cb.Input) {
 			return false
 		}
@@ -471,6 +585,10 @@ func messageBlocksIdentical(a, b Message) bool {
 }
 
 func stripPrefixInvalidatedHistoricalThinking(before, after []Message) []Message {
+	return stripPrefixInvalidatedHistoricalThinkingWithPolicy(before, after, false)
+}
+
+func stripPrefixInvalidatedHistoricalThinkingWithPolicy(before, after []Message, preserveSigned bool) []Message {
 	if len(before) != len(after) || len(after) == 0 {
 		return after
 	}
@@ -493,14 +611,14 @@ func stripPrefixInvalidatedHistoricalThinking(before, after []Message) []Message
 		if after[idx].Role != RoleAssistant {
 			continue
 		}
-		hasThinking := false
+		hasStrippableThinking := false
 		for _, b := range after[idx].Content {
-			if b.Type == ContentThinking {
-				hasThinking = true
+			if b.Type == ContentThinking && (!preserveSigned || b.Signature == "") {
+				hasStrippableThinking = true
 				break
 			}
 		}
-		if !hasThinking {
+		if !hasStrippableThinking {
 			continue
 		}
 		if copied == nil {
@@ -508,7 +626,7 @@ func stripPrefixInvalidatedHistoricalThinking(before, after []Message) []Message
 		}
 		kept := make([]ContentBlock, 0, len(after[idx].Content))
 		for _, b := range after[idx].Content {
-			if b.Type == ContentThinking {
+			if b.Type == ContentThinking && (!preserveSigned || b.Signature == "") {
 				continue
 			}
 			kept = append(kept, b)
@@ -522,188 +640,4 @@ func stripPrefixInvalidatedHistoricalThinking(before, after []Message) []Message
 		return copied
 	}
 	return after
-}
-
-// isRecoverableThinkingSignatureError reports whether err is an upstream 400 /
-// invalid_request_error rejecting replayed thinking blocks or signatures (e.g.
-// across heterogeneous local reverse-proxy channels or chat-completions relays
-// that drop signatures while forcing Claude thinking upstream).
-func isRecoverableThinkingSignatureError(err error) bool {
-	if err == nil || isContextOverflowError(err) {
-		return false
-	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "thoughtsignature") || strings.Contains(lower, "thought_signature") ||
-		strings.Contains(lower, "encrypted_content") {
-		return true
-	}
-	if !strings.Contains(lower, "thinking") && !strings.Contains(lower, "redacted_thinking") {
-		return false
-	}
-	return strings.Contains(lower, "signature") ||
-		strings.Contains(lower, "must start with a thinking block") ||
-		strings.Contains(lower, "expected `thinking`") ||
-		strings.Contains(lower, "expected 'thinking'") ||
-		strings.Contains(lower, "cannot be modified")
-}
-
-func tailToolExchangeHasSignedThinking(msgs []Message) bool {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != RoleAssistant {
-			continue
-		}
-		hasToolUse := false
-		hasSignedThink := false
-		for _, b := range msgs[i].Content {
-			if b.Type == ContentToolUse {
-				hasToolUse = true
-			}
-			if b.Type == ContentThinking && (b.Signature != "" || b.Data != "") {
-				hasSignedThink = true
-			}
-		}
-		if !hasToolUse {
-			return true
-		}
-		return hasSignedThink
-	}
-	return true
-}
-
-// recoverMessagesFromThinkingSignatureError strips invalidated thinking blocks
-// and folds unsigned [assistant(tool_use) -> user(tool_result)] exchanges into
-// structured <completed_tool_steps> user context so forced-thinking proxy models
-// (e.g. `-high` presets on Vertex/Antigravity relays) never see an unsigned
-// assistant tool_use message while retaining 100% of executed tool outputs.
-func recoverMessagesFromThinkingSignatureError(msgs []Message) ([]Message, bool) {
-	changed := false
-	cleaned := make([]Message, 0, len(msgs))
-	for _, m := range msgs {
-		var kept []ContentBlock
-		for _, b := range m.Content {
-			if b.Type == ContentThinking {
-				changed = true
-				continue
-			}
-			if b.Type == ContentToolUse && b.Signature != "" {
-				b.Signature = ""
-				changed = true
-			}
-			kept = append(kept, b)
-		}
-		if len(kept) == 0 {
-			changed = true
-			continue
-		}
-		if len(cleaned) > 0 && cleaned[len(cleaned)-1].Role == m.Role {
-			cleaned[len(cleaned)-1].Content = append(cleaned[len(cleaned)-1].Content, kept...)
-			changed = true
-			continue
-		}
-		cleaned = append(cleaned, Message{Role: m.Role, Content: kept})
-	}
-
-	out := make([]Message, 0, len(cleaned))
-	appendBlocks := func(role Role, blocks []ContentBlock) {
-		if len(blocks) == 0 {
-			return
-		}
-		if len(out) > 0 && out[len(out)-1].Role == role {
-			out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
-			return
-		}
-		copied := make([]ContentBlock, len(blocks))
-		copy(copied, blocks)
-		out = append(out, Message{Role: role, Content: copied})
-	}
-
-	for i := 0; i < len(cleaned); {
-		m := cleaned[i]
-		if m.Role == RoleAssistant {
-			var notes []string
-			var uses []ContentBlock
-			for _, b := range m.Content {
-				switch b.Type {
-				case ContentText:
-					if strings.TrimSpace(b.Text) != "" {
-						notes = append(notes, strings.TrimSpace(b.Text))
-					}
-				case ContentToolUse:
-					uses = append(uses, b)
-				}
-			}
-			if len(uses) > 0 {
-				changed = true
-				resultsByID := make(map[string]string, len(uses))
-				var extraUserBlocks []ContentBlock
-				if i+1 < len(cleaned) && cleaned[i+1].Role == RoleUser {
-					for _, ub := range cleaned[i+1].Content {
-						if ub.Type == ContentToolResult {
-							resultsByID[ub.ToolUseID] = ub.Text
-						} else {
-							extraUserBlocks = append(extraUserBlocks, ub)
-						}
-					}
-					i += 2
-				} else {
-					i++
-				}
-
-				var sb strings.Builder
-				sb.WriteString("<completed_tool_steps>\n")
-				if len(notes) > 0 {
-					sb.WriteString("Assistant note: ")
-					sb.WriteString(strings.Join(notes, "\n"))
-					sb.WriteByte('\n')
-				}
-				for _, u := range uses {
-					inStr := strings.TrimSpace(string(u.Input))
-					if inStr == "" {
-						inStr = "{}"
-					}
-					sb.WriteString(fmt.Sprintf("[Tool `%s` input: %s]\nResult:\n%s\n\n", u.Name, inStr, resultsByID[u.ID]))
-				}
-				sb.WriteString("</completed_tool_steps>\n[System notice: upstream rejected replayed thinking signatures for the prior tool step. All tool outputs above have already been executed in this workspace — continue directly from these results without re-running completed commands.]")
-
-				folded := make([]ContentBlock, 0, 1+len(extraUserBlocks))
-				folded = append(folded, ContentBlock{Type: ContentText, Text: sb.String()})
-				folded = append(folded, extraUserBlocks...)
-				appendBlocks(RoleUser, folded)
-				continue
-			}
-		}
-		appendBlocks(m.Role, m.Content)
-		i++
-	}
-	return out, changed
-}
-
-// messagesRequireThinkingDisabled reports whether msgs still has an assistant
-// message after the latest plain user prompt where Anthropic would reject
-// `thinking` enabled without a signed thinking block.
-func messagesRequireThinkingDisabled(msgs []Message) bool {
-	if len(msgs) == 0 {
-		return false
-	}
-	lastPlainUser := -1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != RoleUser {
-			continue
-		}
-		hasToolResult := false
-		for _, b := range msgs[i].Content {
-			if b.Type == ContentToolResult {
-				hasToolResult = true
-				break
-			}
-		}
-		if !hasToolResult {
-			lastPlainUser = i
-			break
-		}
-	}
-	if lastPlainUser < 0 {
-		return true
-	}
-	return lastPlainUser < len(msgs)-1
 }

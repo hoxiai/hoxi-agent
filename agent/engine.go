@@ -132,67 +132,6 @@ func (e *Engine) SetMaxConcurrentSubtasks(limit int) {
 	e.subtaskMu.Unlock()
 }
 
-// ForgetSession removes cached cross-turn context calibration/prefix snapshots
-// associated with sessionID.
-func (e *Engine) ForgetSession(sessionID string) {
-	sid := strings.TrimSpace(sessionID)
-	if e == nil || sid == "" {
-		return
-	}
-	prefix := sid + "\x00"
-	e.turnContextMu.Lock()
-	for k, v := range e.turnContextMap {
-		if strings.HasPrefix(k, prefix) || v.sessionID == sid {
-			delete(e.turnContextMap, k)
-		}
-	}
-	e.turnContextMu.Unlock()
-}
-
-func (e *Engine) now() time.Time {
-	if e != nil && e.nowFn != nil {
-		return e.nowFn()
-	}
-	return time.Now()
-}
-
-func (e *Engine) loadTurnContextSnapshot(key string) (turnContextSnapshot, bool) {
-	if e == nil || key == "" {
-		return turnContextSnapshot{}, false
-	}
-	e.turnContextMu.Lock()
-	snap, ok := e.turnContextMap[key]
-	e.turnContextMu.Unlock()
-	return snap, ok
-}
-
-func (e *Engine) saveTurnContextSnapshot(key string, snap turnContextSnapshot) {
-	if e == nil || key == "" {
-		return
-	}
-	e.turnContextMu.Lock()
-	defer e.turnContextMu.Unlock()
-	if e.turnContextMap == nil {
-		e.turnContextMap = make(map[string]turnContextSnapshot)
-	}
-	if _, exists := e.turnContextMap[key]; !exists && len(e.turnContextMap) >= maxTurnContextCacheEntries {
-		var oldestKey string
-		var oldestAt time.Time
-		first := true
-		for k, v := range e.turnContextMap {
-			if first || v.lastObservedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.lastObservedAt
-				first = false
-			}
-		}
-		if oldestKey != "" {
-			delete(e.turnContextMap, oldestKey)
-		}
-	}
-	e.turnContextMap[key] = snap
-}
-
 func (e *Engine) acquireSubtaskSlot(ctx context.Context) (func(), error) {
 	if e == nil {
 		return func() {}, nil
@@ -279,6 +218,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	compactLimit := effectiveCompactContextLimit(target.ContextLimit, toolSpecs)
 	contextThresholds := resolveTurnContextThresholds(target)
 	tokenTracker := newContextTokenTracker()
+	tokenTracker.preserveSignedThinking = target.Protocol == llm.ProtocolOpenAIResponses
 	tokenTracker.nowFn = e.nowFn
 	tokenTracker.onDiagnostic = e.onDiagnostic
 	loopGuard := newStepLoopGuard()
@@ -453,13 +393,23 @@ stepLoop:
 			if stepThinkingRecovered || ctx.Err() != nil || !isRecoverableThinkingSignatureError(cause) {
 				return false
 			}
-			recovered, changed := recoverMessagesFromThinkingSignatureError(msgs)
-			needDisable := messagesRequireThinkingDisabled(recovered)
+			var recovered []Message
+			var changed, needDisable bool
+			if target.Protocol == llm.ProtocolOpenAIResponses {
+				// Responses encrypted_content is stateless: drop stale reasoning
+				// items without folding tool exchanges or disabling future effort.
+				recovered, changed = stripThinkingBlocksOnly(msgs)
+			} else {
+				recovered, changed = recoverMessagesFromThinkingSignatureError(msgs)
+				needDisable = messagesRequireThinkingDisabled(recovered)
+			}
 			if !changed && (!needDisable || effectiveEffort == "") {
 				return false
 			}
 			stepThinkingRecovered = true
-			foldUnsignedToolSteps = true
+			if target.Protocol != llm.ProtocolOpenAIResponses {
+				foldUnsignedToolSteps = true
+			}
 			msgs = recovered
 			tokenTracker.InvalidateAnchor(true)
 			if needDisable {
@@ -497,6 +447,7 @@ stepLoop:
 					localCodexTurnState = ""
 					target.Protocol = llm.ProtocolOpenAI
 					target.FallbackOpenAI = false
+					tokenTracker.preserveSignedThinking = false
 					tokenTracker.InvalidateAnchor(true)
 					drv, err = e.drivers.Create(target.Protocol)
 					if err != nil {

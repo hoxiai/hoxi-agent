@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/hoxiai/hoxi-agent/llm"
 )
 
 const (
@@ -72,6 +74,29 @@ const readOnlySubtaskGuidance = `<native_agent_guidelines>
 </hoxi_tool_safety>`
 
 const onDemandHostToolGuidanceBullet = "\n- Optional host tools (hoxi_browser, hoxi_computer, hoxi_data, hoxi_schedule, hoxi_tools, hoxi_image, hoxi_video, hoxi_speech) are loaded on demand: call load_host_tool with the tool name first to expose its parameters, then invoke it via call_host_tool(name, args)."
+
+const openAIReasoningCodingGuidance = `<openai_coding_guidance>
+- Drive the user's request to full completion: inspect the actual files, make complete edits, run targeted verification, and fix failures before stopping—do not pause mid-task to ask whether to continue unless blocked by genuine ambiguity or an approval gate.
+- Use the fastest direct inspection path: reach for hoxi_code_index for symbol definitions, callers, or blast radius, or go straight to grep and read (passing a generous limit when you need full file context) without over-deliberating between tools.
+- Keep intermediate commentary before tool calls concise and concrete; reserve thorough explanations for your final answer.
+</openai_coding_guidance>`
+
+func effectiveDriverPromptPatch(drv ModelDriver, target llm.StreamTarget, callerSystem, effectiveMode string, subtaskDepth int) string {
+	var base string
+	if drv != nil {
+		base = strings.TrimSpace(drv.SystemPromptPatch())
+	}
+	if isPackagedAppSession(callerSystem) {
+		return base
+	}
+	if subtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan") {
+		return base
+	}
+	if !isOpenAIResponsesReasoningModel(target.ModelID) {
+		return base
+	}
+	return appendSystemPromptSuffix(base, openAIReasoningCodingGuidance)
+}
 
 const planModeConsentGuidance = `<plan_mode_protocol>
 - Session is currently in read-only Plan mode: inspect code, callers, and blast radius thoroughly using read-only tools before proposing changes.

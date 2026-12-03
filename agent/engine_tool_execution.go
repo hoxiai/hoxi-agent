@@ -159,8 +159,14 @@ func (e *Engine) executeToolCalls(
 		var inputMap map[string]any
 		_ = json.Unmarshal(c.Input, &inputMap)
 		var meta map[string]any
-		if c.Signature != "" {
-			meta = map[string]any{"thoughtSignature": c.Signature}
+		if c.Signature != "" || c.BlockOrder > 0 {
+			meta = map[string]any{}
+			if c.Signature != "" {
+				meta["thoughtSignature"] = c.Signature
+			}
+			if c.BlockOrder > 0 {
+				meta["blockOrder"] = c.BlockOrder
+			}
 		}
 		emit(EngineEvent{
 			Kind:     EngineToolPending,
@@ -233,8 +239,14 @@ func (e *Engine) runSingleTool(
 	var inputMap map[string]any
 	_ = json.Unmarshal(call.Input, &inputMap)
 	var baseMeta map[string]any
-	if call.Signature != "" {
-		baseMeta = map[string]any{"thoughtSignature": call.Signature}
+	if call.Signature != "" || call.BlockOrder > 0 {
+		baseMeta = map[string]any{}
+		if call.Signature != "" {
+			baseMeta["thoughtSignature"] = call.Signature
+		}
+		if call.BlockOrder > 0 {
+			baseMeta["blockOrder"] = call.BlockOrder
+		}
 	}
 	callTC.OnToolOutput = func(partial string) {
 		if strings.TrimSpace(partial) == "" {
@@ -310,12 +322,17 @@ func (e *Engine) runSingleTool(
 		}
 	}
 	mergedMeta := out.Metadata
-	if call.Signature != "" {
-		mergedMeta = make(map[string]any, len(out.Metadata)+1)
+	if call.Signature != "" || call.BlockOrder > 0 {
+		mergedMeta = make(map[string]any, len(out.Metadata)+2)
 		for k, v := range out.Metadata {
 			mergedMeta[k] = v
 		}
-		mergedMeta["thoughtSignature"] = call.Signature
+		if call.Signature != "" {
+			mergedMeta["thoughtSignature"] = call.Signature
+		}
+		if call.BlockOrder > 0 {
+			mergedMeta["blockOrder"] = call.BlockOrder
+		}
 	}
 	if err != nil || out.IsError {
 		errText := out.Output

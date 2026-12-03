@@ -363,8 +363,13 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 			if resolved.HasEndpoint {
 				if nextDrv, err := e.drivers.Create(resolved.Protocol); err == nil {
 					prevTarget := *st.target
-					providerChanged := !strings.EqualFold(resolved.ProviderID, prevTarget.ProviderID) || resolved.Protocol != prevTarget.Protocol
+					modelChanged := !strings.EqualFold(resolved.ProviderID, prevTarget.ProviderID) ||
+						resolved.Protocol != prevTarget.Protocol ||
+						!strings.EqualFold(resolved.ModelID, prevTarget.ModelID)
 					*st.target = applyConfigContextTargetOptions(resolved, st.cfgDoc)
+					if st.tokenTracker != nil {
+						st.tokenTracker.preserveSignedThinking = st.target.Protocol == llm.ProtocolOpenAIResponses
+					}
 					if st.localCodexTurnState != nil {
 						*st.localCodexTurnState = ""
 					}
@@ -379,7 +384,7 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 							*st.effectiveFast = false
 						}
 					}
-					if providerChanged {
+					if modelChanged {
 						*st.msgs = stripThinkingBlocksForModelSwitch(*st.msgs)
 					}
 					st.catalog.configureModelTools(*st.target, *st.msgs, st.cfgDoc)
@@ -412,7 +417,7 @@ func (e *Engine) promoteTurnModeToBuild(st steerTurnState) {
 	if spec, ok := st.agentMap["plan"]; ok && strings.TrimSpace(spec.Prompt) != "" {
 		*st.callerSystem = strings.TrimSpace(strings.Replace(*st.callerSystem, strings.TrimSpace(spec.Prompt), "", 1))
 	}
-	rebuilt, _ := buildSystemPromptWithRulesForTarget(st.req.WorktreeDir, *st.callerSystem, (*st.drv).SystemPromptPatch(), *st.effectiveMode, st.req.SubtaskDepth, st.cfgDoc, prefersApplyPatchModel(*st.target, st.cfgDoc))
+	rebuilt, _ := buildSystemPromptWithRulesForTarget(st.req.WorktreeDir, *st.callerSystem, effectiveDriverPromptPatch(*st.drv, *st.target, *st.callerSystem, *st.effectiveMode, st.req.SubtaskDepth), *st.effectiveMode, st.req.SubtaskDepth, st.cfgDoc, prefersApplyPatchModel(*st.target, st.cfgDoc))
 	st.catalog.configureTaskPolicy(*st.origMode, st.agentMap, st.cfgDoc)
 	if isOrchestratorActive(*st.req) {
 		st.catalog.configureOrchestrator(true, *st.effectiveMode)
@@ -444,7 +449,7 @@ func stripThinkingBlocksForModelSwitch(msgs []Message) []Message {
 			continue
 		}
 		for _, b := range m.Content {
-			if b.Type == ContentThinking {
+			if b.Type == ContentThinking || b.Phase != "" || (b.Type == ContentToolUse && b.Signature != "") {
 				changed = true
 				break
 			}
@@ -466,6 +471,10 @@ func stripThinkingBlocksForModelSwitch(msgs []Message) []Message {
 		for _, b := range m.Content {
 			if b.Type == ContentThinking {
 				continue
+			}
+			b.Phase = ""
+			if b.Type == ContentToolUse {
+				b.Signature = ""
 			}
 			kept = append(kept, b)
 		}

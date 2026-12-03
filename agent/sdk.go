@@ -2,6 +2,7 @@ package agent
 
 import (
 	"strings"
+	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
@@ -225,5 +226,70 @@ func (e *Engine) assembleSystemPrompt(req TurnRequest, callerSystem, driverPatch
 	if e.customSystemPrompt || req.RawSystemPrompt {
 		return buildCustomSystemPrompt(req.WorktreeDir, callerSystem, driverPatch, e.includeEnvironment), RulesLoadResult{}
 	}
-	return buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, driverPatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
+	effectivePatch := strings.TrimSpace(driverPatch)
+	if !isPackagedAppSession(callerSystem) && !(req.SubtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")) && isOpenAIResponsesReasoningModel(target.ModelID) {
+		effectivePatch = appendSystemPromptSuffix(effectivePatch, openAIReasoningCodingGuidance)
+	}
+	return buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
+}
+
+// ForgetSession removes cached cross-turn context calibration/prefix snapshots
+// associated with sessionID.
+func (e *Engine) ForgetSession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if e == nil || sid == "" {
+		return
+	}
+	prefix := sid + "\x00"
+	e.turnContextMu.Lock()
+	for k, v := range e.turnContextMap {
+		if strings.HasPrefix(k, prefix) || v.sessionID == sid {
+			delete(e.turnContextMap, k)
+		}
+	}
+	e.turnContextMu.Unlock()
+}
+
+func (e *Engine) now() time.Time {
+	if e != nil && e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
+func (e *Engine) loadTurnContextSnapshot(key string) (turnContextSnapshot, bool) {
+	if e == nil || key == "" {
+		return turnContextSnapshot{}, false
+	}
+	e.turnContextMu.Lock()
+	snap, ok := e.turnContextMap[key]
+	e.turnContextMu.Unlock()
+	return snap, ok
+}
+
+func (e *Engine) saveTurnContextSnapshot(key string, snap turnContextSnapshot) {
+	if e == nil || key == "" {
+		return
+	}
+	e.turnContextMu.Lock()
+	defer e.turnContextMu.Unlock()
+	if e.turnContextMap == nil {
+		e.turnContextMap = make(map[string]turnContextSnapshot)
+	}
+	if _, exists := e.turnContextMap[key]; !exists && len(e.turnContextMap) >= maxTurnContextCacheEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, v := range e.turnContextMap {
+			if first || v.lastObservedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.lastObservedAt
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(e.turnContextMap, oldestKey)
+		}
+	}
+	e.turnContextMap[key] = snap
 }
