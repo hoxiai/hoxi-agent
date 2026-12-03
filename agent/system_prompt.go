@@ -17,7 +17,7 @@ const (
 )
 
 const (
-	applyPatchEditGuidance = "- Always read relevant lines before editing; prefer write/edit/apply_patch over bash heredocs or python file-write scripts (batch independent edits across files into a single apply_patch call when practical) so changes stay tracked by file revisions and automatic compiler diagnostics."
+	applyPatchEditGuidance = "- Always read relevant lines before editing; prefer apply_patch (batching targeted single- or multi-file edits cleanly), edit, or write over bash heredocs or python file-write scripts so changes stay tracked by file revisions and automatic compiler diagnostics."
 	multiEditToolGuidance  = "- Always read relevant lines before editing; prefer edit (single targeted change), multiedit (multiple atomic edits in one file), or write (new files) over bash heredocs or python file-write scripts so changes stay tracked by file revisions and automatic compiler diagnostics."
 	applyPatchDiagGuidance = "- Whenever edit/write/apply_patch returns compiler or linter Diagnostics, resolve all introduced errors before finishing."
 	multiEditDiagGuidance  = "- Whenever edit/multiedit/write returns compiler or linter Diagnostics, resolve all introduced errors before finishing."
@@ -76,8 +76,8 @@ const readOnlySubtaskGuidance = `<native_agent_guidelines>
 const onDemandHostToolGuidanceBullet = "\n- Optional host tools (hoxi_browser, hoxi_computer, hoxi_data, hoxi_schedule, hoxi_tools, hoxi_image, hoxi_video, hoxi_speech) are loaded on demand: call load_host_tool with the tool name first to expose its parameters, then invoke it via call_host_tool(name, args)."
 
 const openAIReasoningCodingGuidance = `<openai_coding_guidance>
-- Drive the user's request to full completion: inspect the actual files, make complete edits, run targeted verification, and fix failures before stopping—do not pause mid-task to ask whether to continue unless blocked by genuine ambiguity or an approval gate.
-- Use the fastest direct inspection path: reach for hoxi_code_index for symbol definitions, callers, or blast radius, or go straight to grep and read (passing a generous limit when you need full file context) without over-deliberating between tools.
+- Drive the user's request to full completion: inspect the actual files, make complete edits (preferring apply_patch for targeted single- or multi-file changes), run targeted verification, and fix failures before stopping—do not pause mid-task to ask whether to continue unless blocked by genuine ambiguity or an approval gate.
+- Avoid keyhole reading or over-deliberating between inspection tools: use hoxi_code_index for symbol definitions, callers, or blast radius, or go straight to grep and read (passing a generous limit when full file context helps).
 - Keep intermediate commentary before tool calls concise and concrete; reserve thorough explanations for your final answer.
 </openai_coding_guidance>`
 

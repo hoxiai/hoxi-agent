@@ -10,9 +10,53 @@ import (
 
 var (
 	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
+	openAIOSeriesModelRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])o[134](?:$|[._:-])`)
+	openAIXHighModelRe              = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:gpt-(?:5\.[2-9]|[67])(?:$|[._:-])|.*-codex-max(?:$|[._:-]))`)
+	openAIMaxEffortModelRe          = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-[67](?:$|[._:-])`)
+	openAIProHighOnlyRe             = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-[56]-pro(?:$|-\d{4}-\d\d-\d\d$|[._:-])`)
+	openAIGPT5MinorProRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.[2-9]-pro(?:$|-\d{4}-\d\d-\d\d$|[._:-])`)
+	openAIMiniHighCapRe             = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:gpt-5(?:\.1)?-(?:mini|nano|codex-mini)|codex-mini)(?:$|[._:-])`)
 	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5|gpt-[567](?:\.\d+)?-chat)(?:$|[._:-])`)
 	proxyBakedEffortSuffixRe        = regexp.MustCompile(`(?i)(?:-(?:low|medium|high|xhigh|max)|:thinking)$`)
 )
+
+func clampOpenAIReasoningEffort(target llm.StreamTarget, effort string) string {
+	eff := llm.NormalizeEffortName(effort)
+	if eff == "" || !isOpenAIResponsesReasoningModel(target.ModelID) {
+		return eff
+	}
+	lower := strings.ToLower(strings.TrimSpace(target.ModelID))
+	if openAIProHighOnlyRe.MatchString(lower) {
+		return "high"
+	}
+	if openAIGPT5MinorProRe.MatchString(lower) {
+		switch eff {
+		case "low":
+			return "medium"
+		case "max":
+			return "xhigh"
+		default:
+			return eff
+		}
+	}
+	if openAIOSeriesModelRe.MatchString(lower) || openAIMiniHighCapRe.MatchString(lower) {
+		if eff == "xhigh" || eff == "max" {
+			return "high"
+		}
+		return eff
+	}
+	officialHost := isOfficialOpenAIResponsesHost(target) || isStrictOpenAIChatHost(target) || isCodexBackendTarget(target)
+	if officialHost && !openAIXHighModelRe.MatchString(lower) && (eff == "xhigh" || eff == "max") {
+		return "high"
+	}
+	if eff == "max" && !openAIMaxEffortModelRe.MatchString(lower) {
+		if openAIXHighModelRe.MatchString(lower) {
+			return "xhigh"
+		}
+		return "high"
+	}
+	return eff
+}
 
 func hasProxyBakedEffortSuffixForTarget(target llm.StreamTarget) bool {
 	if isOfficialOpenAIResponsesHost(target) || isStrictOpenAIChatHost(target) || isCodexBackendTarget(target) {
@@ -44,17 +88,29 @@ func isKnownNonReasoningOpenAIModel(modelID string) bool {
 // and Responses payloads. Known non-reasoning models omit the field entirely;
 // when Target.Variants is populated, effort is clamped to configured variants.
 func openaiReasoningEffort(req ModelRequest) string {
-	eff := llm.NormalizeEffortName(req.Effort)
-	if eff == "" || req.Target.EffortBakedIn || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
+	if req.Target.EffortBakedIn || isKnownNonReasoningOpenAIModel(req.Target.ModelID) {
 		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Effort), "none") {
+		return ""
+	}
+	eff := llm.NormalizeEffortName(req.Effort)
+	if eff == "" {
+		// GPT-5.1/5.2/5.4 default server-side to effort="none" when `reasoning` is
+		// omitted; default unset effort to "medium" for OpenAI reasoning models so
+		// CLI/SDK/subagent/default-effort turns keep chain-of-thought active.
+		if !isOpenAIResponsesReasoningModel(req.Target.ModelID) || hasProxyBakedEffortSuffixForTarget(req.Target) {
+			return ""
+		}
+		eff = "medium"
 	}
 	if len(req.Target.Variants) == 0 {
 		if hasProxyBakedEffortSuffixForTarget(req.Target) {
 			return ""
 		}
-		return eff
+		return clampOpenAIReasoningEffort(req.Target, eff)
 	}
-	clamped, variant := reasoningVariantWithKey(req)
+	clamped, variant := reasoningVariantWithKeyForEffort(req.Target.Variants, eff)
 	if variant == nil {
 		return ""
 	}
@@ -89,12 +145,16 @@ func reasoningVariant(req ModelRequest) map[string]any {
 }
 
 func reasoningVariantWithKey(req ModelRequest) (string, map[string]any) {
-	effort := llm.NormalizeEffortName(req.Effort)
-	if effort == "" || len(req.Target.Variants) == 0 {
+	return reasoningVariantWithKeyForEffort(req.Target.Variants, req.Effort)
+}
+
+func reasoningVariantWithKeyForEffort(variants map[string]any, rawEffort string) (string, map[string]any) {
+	effort := llm.NormalizeEffortName(rawEffort)
+	if effort == "" || len(variants) == 0 {
 		return "", nil
 	}
 	var supported []string
-	for key, raw := range req.Target.Variants {
+	for key, raw := range variants {
 		if variant, ok := raw.(map[string]any); ok {
 			if disabled, _ := variant["disabled"].(bool); !disabled {
 				supported = append(supported, key)
@@ -105,7 +165,7 @@ func reasoningVariantWithKey(req ModelRequest) (string, map[string]any) {
 		return "", nil
 	}
 	effort = llm.ClampEffortToSupported(effort, supported, "")
-	variant, _ := req.Target.Variants[effort].(map[string]any)
+	variant, _ := variants[effort].(map[string]any)
 	return effort, variant
 }
 

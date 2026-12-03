@@ -555,8 +555,28 @@ func countPatchMutationLines(m stagedFileMutation, beforeStr, afterStr string) (
 	return countTextDiffLines(beforeStr, afterStr)
 }
 
+func stripMarkdownPatchFence(norm string) string {
+	lines := strings.Split(norm, "\n")
+	start, end := 0, len(lines)-1
+	for start <= end && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	for end >= start && strings.TrimSpace(lines[end]) == "" {
+		end--
+	}
+	if end-start < 2 {
+		return norm
+	}
+	first := strings.TrimSpace(lines[start])
+	last := strings.TrimSpace(lines[end])
+	if (strings.HasPrefix(first, "```") && last == "```") || (strings.HasPrefix(first, "~~~") && last == "~~~") {
+		return strings.Join(lines[start+1:end], "\n")
+	}
+	return norm
+}
+
 func parseMultiFilePatch(raw string) ([]patchFileOp, error) {
-	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	norm := stripMarkdownPatchFence(strings.ReplaceAll(raw, "\r\n", "\n"))
 	lines := strings.Split(norm, "\n")
 	for _, l := range lines {
 		if strings.HasPrefix(l, "--- ") {
@@ -565,7 +585,7 @@ func parseMultiFilePatch(raw string) ([]patchFileOp, error) {
 		t := strings.TrimSpace(l)
 		if strings.HasPrefix(t, "*** Begin Patch") || strings.HasPrefix(t, "*** Add File:") ||
 			strings.HasPrefix(t, "*** Update File:") || strings.HasPrefix(t, "*** Delete File:") {
-			return parseEnvelopePatch(strings.Split(strings.TrimSpace(norm), "\n"))
+			return parseEnvelopePatch(strings.Split(strings.Trim(norm, "\n"), "\n"))
 		}
 	}
 	return parseUnifiedDiffPatch(lines)
@@ -622,7 +642,7 @@ func parseEnvelopePatch(lines []string) ([]patchFileOp, error) {
 				}
 			}
 			for i < len(lines) {
-				if lines[i] == "*** End of File" {
+				if strings.TrimRight(lines[i], " \t") == "*** End of File" {
 					if len(cur.lines) == 0 || cur.eof {
 						return nil, fmt.Errorf("%s: misplaced end-of-file marker", p)
 					}
@@ -635,6 +655,10 @@ func parseEnvelopePatch(lines []string) ([]patchFileOp, error) {
 				}
 				rawLine := lines[i]
 				if cur.eof {
+					if strings.TrimSpace(rawLine) == "" {
+						i++
+						continue
+					}
 					return nil, fmt.Errorf("%s: content after end-of-file marker", p)
 				}
 				if anchor, hasAnchor, isHeader := parseEnvelopeHunkHeader(rawLine); isHeader {

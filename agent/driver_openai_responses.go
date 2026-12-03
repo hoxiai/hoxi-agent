@@ -12,7 +12,8 @@ import (
 
 func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRequest, error) {
 	codexBackend := isCodexBackendTarget(req.Target)
-	useFreeformPatch := supportsFreeformApplyPatch(req.Target) && toolSpecsContain(req.Tools, "apply_patch")
+	freeformPatchHistory := supportsFreeformApplyPatch(req.Target)
+	useFreeformPatchTool := freeformPatchHistory && toolSpecsContain(req.Tools, "apply_patch")
 	hardened := hardenMessagesForRequest(req.Messages, false)
 	inputItems := make([]map[string]any, 0, len(hardened))
 	customCallIDs := make(map[string]bool)
@@ -100,7 +101,7 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 					userMulti = append(userMulti, map[string]any{"type": "input_text", "text": unsupportedMediaText(b, d.Protocol())})
 				}
 			case ContentToolUse:
-				if useFreeformPatch && b.Name == "apply_patch" {
+				if freeformPatchHistory && b.Name == "apply_patch" {
 					customCallIDs[b.ID] = true
 					inputItems = append(inputItems, map[string]any{
 						"type": "custom_tool_call", "call_id": b.ID, "name": b.Name, "input": extractFreeformApplyPatchInput(b.Input),
@@ -157,17 +158,20 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 		}
 		payload["reasoning"] = rMap
 		payload["include"] = []string{"reasoning.encrypted_content"}
-	} else if codexBackend || isOpenAIResponsesReasoningModel(req.Target.ModelID) {
+	} else if codexBackend && isOpenAIResponsesReasoningModel(req.Target.ModelID) && !strings.EqualFold(strings.TrimSpace(req.Effort), "none") {
+		payload["reasoning"] = map[string]string{"summary": "auto"}
+		payload["include"] = []string{"reasoning.encrypted_content"}
+	} else if isOpenAIResponsesReasoningModel(req.Target.ModelID) {
 		payload["include"] = []string{"reasoning.encrypted_content"}
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			if useFreeformPatch && t.Name == "apply_patch" {
+			if useFreeformPatchTool && t.Name == "apply_patch" {
 				tools = append(tools, map[string]any{
 					"type":        "custom",
 					"name":        t.Name,
-					"description": t.Description,
+					"description": freeformApplyPatchDescription(t.Description),
 				})
 				continue
 			}

@@ -65,6 +65,22 @@ func (r stepStreamResult) hasReplyText() bool {
 	return false
 }
 
+// onlyCommentaryText reports whether the step emitted only intermediate OpenAI
+// Responses `commentary` text (no final_answer or unphased reply text).
+func (r stepStreamResult) onlyCommentaryText() bool {
+	sawCommentary := false
+	for _, block := range r.asstBlocks {
+		if block.Type != ContentText || strings.TrimSpace(block.Text) == "" {
+			continue
+		}
+		if block.Phase != "commentary" {
+			return false
+		}
+		sawCommentary = true
+	}
+	return sawCommentary
+}
+
 func (e *Engine) noteEmptyReply(ctx context.Context, target llm.StreamTarget, latency time.Duration, step int, r stepStreamResult, emit func(EngineEvent)) {
 	e.reportStreamOutcome(ctx, target, latency, errEmptyModelReply)
 	discardAbortedThinkingParts(step, r.emittedThinkPartIDs, emit)

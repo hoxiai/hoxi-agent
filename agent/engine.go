@@ -332,7 +332,14 @@ stepLoop:
 		}
 		maxOut := target.OutputLimit
 		if maxOut <= 0 {
-			maxOut = 8192
+			if isOpenAIResponsesReasoningModel(target.ModelID) || target.Protocol == llm.ProtocolOpenAIResponses {
+				maxOut = 32768
+				if target.ContextLimit > 0 && maxOut > target.ContextLimit/4 {
+					maxOut = max(8192, target.ContextLimit/4)
+				}
+			} else {
+				maxOut = 8192
+			}
 		}
 		fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
 		budgetState := e.manageStepContextBudget(ctx, stepContextBudgetInput{
@@ -556,7 +563,8 @@ stepLoop:
 			if streamed.chantingLoop && ctx.Err() == nil {
 				if canRecoverThinkingChant(streamed, chantingRecoveries, step, maxSteps) {
 					chantingRecoveries++
-					msgs = appendThinkingChantRecoveryMessages(msgs)
+					discardAbortedThinkingParts(step, streamed.emittedThinkPartIDs, emit)
+					msgs = appendThinkingChantRecoveryMessages(msgs, streamed.asstBlocks)
 					break
 				}
 				return parseErr
@@ -660,7 +668,7 @@ stepLoop:
 
 		if len(streamed.toolCalls) == 0 {
 			if isTruncatedFinishReason(streamed.stepFinish) {
-				if (streamed.visibleTextLen == 0 || streamed.droppedTruncatedTool) && truncationRecoveries == 0 && step < maxSteps {
+				if (streamed.visibleTextLen == 0 || streamed.onlyCommentaryText() || streamed.droppedTruncatedTool) && truncationRecoveries < 2 && step < maxSteps {
 					truncationRecoveries++
 					if len(streamed.asstBlocks) == 0 {
 						msgs = append(msgs, Message{

@@ -22,12 +22,14 @@ var errStreamChantingLoop = errors.New("model entered a repetitive output loop")
 // substring verification. Fenced code blocks and structural divider lines are
 // ignored so legitimate formatted output never false-positives.
 type streamChantingDetector struct {
-	buf         []rune
-	stats       map[uint64][]int
-	nextScan    int
-	inCodeBlock bool
-	lineBuf     strings.Builder
-	fenceChar   rune
+	buf          []rune
+	stats        map[uint64][]int
+	nextScan     int
+	inCodeBlock  bool
+	lineBuf      strings.Builder
+	fenceChar    rune
+	fenceLen     int
+	fenceHasLead bool
 }
 
 func newStreamChantingDetector() *streamChantingDetector {
@@ -43,6 +45,8 @@ func (d *streamChantingDetector) Reset() {
 	d.resetWindow()
 	d.inCodeBlock = false
 	d.fenceChar = 0
+	d.fenceLen = 0
+	d.fenceHasLead = false
 	d.lineBuf.Reset()
 }
 
@@ -97,28 +101,74 @@ func isFenceLinePrefix(line string) bool {
 	return trimmed == "```" || trimmed == "~~~"
 }
 
-func (d *streamChantingDetector) handleCompletedLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if len(trimmed) >= 3 && (strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")) {
-		ch := rune(trimmed[0])
-		if !d.inCodeBlock {
-			d.inCodeBlock = true
-			d.fenceChar = ch
-		} else if d.fenceChar == ch {
-			d.inCodeBlock = false
-			d.fenceChar = 0
+func stripMarkdownFenceLead(line string) (string, bool) {
+	s := strings.TrimSpace(line)
+	hadLead := false
+	for {
+		switch {
+		case strings.HasPrefix(s, ">"):
+			s = strings.TrimSpace(s[1:])
+			hadLead = true
+		case strings.HasPrefix(s, "- "), strings.HasPrefix(s, "* "), strings.HasPrefix(s, "+ "):
+			s = strings.TrimSpace(s[2:])
+			hadLead = true
+		default:
+			return s, hadLead
 		}
+	}
+}
+
+func parseFenceRun(trimmed string) (ch rune, count int, rest string, ok bool) {
+	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return 0, 0, "", false
+	}
+	ch = rune(trimmed[0])
+	i := 0
+	for i < len(trimmed) && rune(trimmed[i]) == ch {
+		i++
+	}
+	if i < 3 {
+		return 0, 0, "", false
+	}
+	return ch, i, trimmed[i:], true
+}
+
+func (d *streamChantingDetector) handleCompletedLine(line string) bool {
+	if !d.inCodeBlock {
+		trimmed, hadLead := stripMarkdownFenceLead(line)
+		if ch, count, rest, ok := parseFenceRun(trimmed); ok {
+			// CommonMark: backtick fence info strings cannot contain backticks
+			// (prevents inline `- ```foo``` is a helper` from latching code mode).
+			if ch != '`' || !strings.ContainsRune(rest, '`') {
+				d.inCodeBlock = true
+				d.fenceChar = ch
+				d.fenceLen = count
+				d.fenceHasLead = hadLead
+				d.resetWindow()
+				return true
+			}
+		}
+		if isChantDividerLine(strings.TrimSpace(line)) {
+			d.resetWindow()
+			return true
+		}
+		return false
+	}
+
+	// Only strip blockquote/list leads while closing when the opening fence had one
+	// (so `- ```go` / `+ ``` ` lines inside a top-level ```diff block stay inside).
+	candidate := strings.TrimSpace(line)
+	if d.fenceHasLead {
+		candidate, _ = stripMarkdownFenceLead(line)
+	}
+	if ch, count, rest, ok := parseFenceRun(candidate); ok && ch == d.fenceChar && count >= d.fenceLen && strings.TrimSpace(rest) == "" {
+		d.inCodeBlock = false
+		d.fenceChar = 0
+		d.fenceLen = 0
+		d.fenceHasLead = false
 		d.resetWindow()
-		return true
 	}
-	if d.inCodeBlock {
-		return true
-	}
-	if isChantDividerLine(trimmed) {
-		d.resetWindow()
-		return true
-	}
-	return false
+	return true
 }
 
 func isChantDividerLine(trimmed string) bool {
@@ -250,17 +300,26 @@ func runeSlicesEqual(a, b []rune) bool {
 func canRecoverThinkingChant(streamed stepStreamResult, chantingRecoveries, step, maxSteps int) bool {
 	return streamed.chantingLoop &&
 		streamed.chantingInThinking &&
-		streamed.visibleTextLen == 0 &&
+		(streamed.visibleTextLen == 0 || streamed.onlyCommentaryText()) &&
 		len(streamed.toolCalls) == 0 &&
 		chantingRecoveries == 0 &&
 		step < maxSteps
 }
 
-func appendThinkingChantRecoveryMessages(msgs []Message) []Message {
+func appendThinkingChantRecoveryMessages(msgs []Message, asstBlocks []ContentBlock) []Message {
+	var kept []ContentBlock
+	for _, b := range asstBlocks {
+		if b.Type == ContentText && strings.TrimSpace(b.Text) != "" {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		kept = []ContentBlock{{Type: ContentText, Text: "[reasoning stopped after entering a repetitive loop]"}}
+	}
 	return append(msgs,
 		Message{
 			Role:    RoleAssistant,
-			Content: []ContentBlock{{Type: ContentText, Text: "[reasoning stopped after entering a repetitive loop]"}},
+			Content: kept,
 		},
 		Message{
 			Role: RoleUser,

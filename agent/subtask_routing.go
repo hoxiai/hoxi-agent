@@ -255,6 +255,9 @@ func (e *Engine) runSubtask(
 		childMode = "build"
 	}
 	childMaxSteps := subtaskMaxSteps
+	if !childReadOnly {
+		childMaxSteps = 24
+	}
 	if isOrchExecutor {
 		childMaxSteps = orchestratorExecutorMaxSteps
 	}

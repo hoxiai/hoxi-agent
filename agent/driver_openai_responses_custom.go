@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -121,13 +122,35 @@ func supportsFreeformApplyPatch(target llm.StreamTarget) bool {
 	return freeformApplyPatchModelRe.MatchString(lower)
 }
 
+func freeformApplyPatchDescription(base string) string {
+	const spec = "\nEmit raw patch text directly (no JSON wrapper and no markdown code fences) using:\n*** Begin Patch\n*** Update File: <path>\n*** Move to: <new_path> (optional)\n@@ <unique anchor>\n context line\n-old line\n+new line\n*** End of File (optional, only at file end)\n*** Add File: <new_path>\n+file line\n*** Delete File: <path>\n*** End Patch"
+	return strings.TrimSpace(base) + spec
+}
+
 func extractFreeformApplyPatchInput(raw json.RawMessage) string {
 	var obj map[string]any
-	if json.Unmarshal(raw, &obj) == nil && len(obj) == 1 {
-		for _, key := range []string{"patch", "diff"} {
-			if s, ok := obj[key].(string); ok {
-				return s
+	if json.Unmarshal(raw, &obj) == nil {
+		if len(obj) == 1 {
+			for _, key := range []string{"patch", "diff"} {
+				if s, ok := obj[key].(string); ok {
+					return s
+				}
 			}
+		}
+		// Never replay compacted JSON metadata as freeform custom_tool_call input.
+		if prunedMsg, ok := obj["_prunedInput"].(string); ok && prunedMsg != "" {
+			var files []string
+			if rawFiles, ok := obj["files"].([]any); ok {
+				for _, f := range rawFiles {
+					if s, ok := f.(string); ok && s != "" {
+						files = append(files, s)
+					}
+				}
+			}
+			if len(files) > 0 {
+				return fmt.Sprintf("*** Begin Patch\n*** Note: %s (%s)\n*** End Patch", prunedMsg, strings.Join(files, ", "))
+			}
+			return fmt.Sprintf("*** Begin Patch\n*** Note: %s\n*** End Patch", prunedMsg)
 		}
 	}
 	return strings.TrimSpace(string(raw))

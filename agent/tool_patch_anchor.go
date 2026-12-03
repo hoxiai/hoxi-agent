@@ -105,15 +105,38 @@ func applyPatchHunks(src string, hunks []envelopeHunk) (string, error) {
 		}
 		out = append(out, lines[cursor:pos]...)
 		cursor = pos
+		var rebasedNew []string
+		if len(old) > 0 && !linesMatchAt(lines, old, pos, envelopeNormalizers[0]) && !linesMatchAt(lines, old, pos, envelopeNormalizers[1]) {
+			var newBlock []string
+			hasAdded := false
+			for _, line := range h.lines {
+				if line.prefix == ' ' || line.prefix == '+' {
+					newBlock = append(newBlock, line.text)
+					if line.prefix == '+' {
+						hasAdded = true
+					}
+				}
+			}
+			if hasAdded {
+				rebasedNew = rebaseMatchedIndentation(lines[pos:pos+len(old)], old, newBlock)
+			}
+		}
+		newIdx := 0
 		for _, line := range h.lines {
 			switch line.prefix {
 			case ' ':
 				out = append(out, lines[cursor])
 				cursor++
+				newIdx++
 			case '-':
 				cursor++
 			case '+':
-				out = append(out, line.text)
+				if newIdx < len(rebasedNew) {
+					out = append(out, rebasedNew[newIdx])
+				} else {
+					out = append(out, line.text)
+				}
+				newIdx++
 			}
 		}
 	}
@@ -125,10 +148,22 @@ func applyPatchHunks(src string, hunks []envelopeHunk) (string, error) {
 	return result, nil
 }
 
+var patchUnicodePunctReplacer = strings.NewReplacer(
+	"\u2018", "'", "\u2019", "'", "\u201a", "'", "\u201b", "'",
+	"\u201c", "\"", "\u201d", "\"", "\u201e", "\"", "\u201f", "\"",
+	"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2015", "-", "\u2212", "-",
+	"\u00a0", " ", "\u2002", " ", "\u2003", " ", "\u2009", " ", "\u202f", " ", "\u3000", " ",
+)
+
+func normalizePatchUnicodePunct(s string) string {
+	return strings.TrimSpace(patchUnicodePunctReplacer.Replace(s))
+}
+
 var envelopeNormalizers = []func(string) string{
 	func(s string) string { return s },
 	func(s string) string { return strings.TrimRight(s, " \t") },
 	strings.TrimSpace,
+	normalizePatchUnicodePunct,
 }
 
 func linesMatchAt(lines, pattern []string, pos int, normalize func(string) string) bool {
@@ -356,7 +391,7 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 		}
 		matched, err := matchEnvelopeLines(lines, old, cursor, h.eof, false)
 		if err != nil {
-			return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], err)
+			return -1, fmt.Errorf("hunk %d (%q): %w%s", hunkNum, old[0], err, hunkMismatchHint(lines, old, cursor, -1))
 		}
 		return matched, nil
 	}
@@ -373,7 +408,7 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 				return -1, fmt.Errorf("hunk %d anchor %q did not match and hunk body (%q): %w", hunkNum, missingAnchor, old[0], fbErr)
 			}
 		}
-		return -1, fmt.Errorf("hunk %d anchor %q: did not match file contents", hunkNum, missingAnchor)
+		return -1, fmt.Errorf("hunk %d anchor %q: did not match file contents%s", hunkNum, missingAnchor, hunkMismatchHint(lines, old, cursor, -1))
 	}
 	if len(old) == 0 {
 		if len(anchorPositions) > 1 {
@@ -421,7 +456,7 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 				return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], fbErr)
 			}
 		}
-		return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], err)
+		return -1, fmt.Errorf("hunk %d (%q): %w%s", hunkNum, old[0], err, hunkMismatchHint(lines, old, cursor, ap))
 	}
 
 	// Multiple lines matched the anchor: disambiguate using the hunk body within
@@ -467,7 +502,26 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 	} else if strings.Contains(fbErr.Error(), "ambiguous") {
 		return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], fbErr)
 	}
-	return -1, fmt.Errorf("hunk %d (%q): did not match file contents", hunkNum, old[0])
+	return -1, fmt.Errorf("hunk %d (%q): did not match file contents%s", hunkNum, old[0], hunkMismatchHint(lines, old, cursor, -1))
+}
+
+func hunkMismatchHint(lines, old []string, cursor, anchorPos int) string {
+	if cursor > 0 && len(old) > 0 {
+		if earlier, err := matchEnvelopeLinesRange(lines, old, 0, cursor, false, false); err == nil {
+			return fmt.Sprintf(" (matched earlier at line %d before previous hunk end at line %d; order hunks top-to-bottom)", earlier+1, cursor)
+		}
+	}
+	if anchorPos >= 0 && anchorPos < len(lines) {
+		start := max(0, anchorPos-1)
+		end := min(len(lines), anchorPos+8)
+		var b strings.Builder
+		b.WriteString("\nActual lines near anchor:\n")
+		for i := start; i < end; i++ {
+			fmt.Fprintf(&b, "%d: %s\n", i+1, lines[i])
+		}
+		return b.String()
+	}
+	return ""
 }
 
 // Prefer exact evidence. A weaker whitespace match must also be unique.

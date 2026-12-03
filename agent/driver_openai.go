@@ -79,7 +79,7 @@ func isStrictNonOpenAIChatHost(target llm.StreamTarget) bool {
 	return false
 }
 
-var extendedRetentionModel = regexp.MustCompile(`(?i)^(gpt-5(\.5(-pro)?|\.4(-pro|-mini)?|\.3|\.2(-pro|-codex)?|\.1(-codex(-max|-mini)?|-chat-latest)?|-codex)?|gpt-4\.1)(-\d{4}-\d\d-\d\d)?$`)
+var extendedRetentionModel = regexp.MustCompile(`(?i)^(gpt-6(?:[.-][a-z0-9]+)*|gpt-5(?:\.5(-pro)?|\.4(-pro|-mini|-nano|-codex)?|\.3(-codex)?|\.2(-pro|-codex)?|\.1(-codex(-max|-mini)?|-chat-latest)?|-pro|-mini|-codex)?|gpt-4\.1)(-\d{4}-\d\d-\d\d)?$`)
 
 func supportsResponsesExtendedRetention(t llm.StreamTarget) bool {
 	u, err := url.Parse(t.BaseURL)

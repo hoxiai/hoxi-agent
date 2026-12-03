@@ -46,6 +46,10 @@ func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, tr
 		return "", err
 	}
 	maxOut := 8192
+	if isOpenAIResponsesReasoningModel(target.ModelID) {
+		// OpenAI reasoning tokens share max_output_tokens; avoid starving summaries.
+		maxOut = 32768
+	}
 	if target.OutputLimit > 0 && target.OutputLimit < maxOut {
 		maxOut = target.OutputLimit
 	}
