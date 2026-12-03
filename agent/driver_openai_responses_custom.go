@@ -162,3 +162,19 @@ func wrapCustomToolCallInput(name, rawInput string) (json.RawMessage, error) {
 	}
 	return json.RawMessage(encoded), nil
 }
+
+func extractResponsesReasoningSummary(item map[string]any) string {
+	summaries, ok := item["summary"].([]any)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, s := range summaries {
+		if sm, _ := s.(map[string]any); sm != nil {
+			if txt, _ := sm["text"].(string); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}

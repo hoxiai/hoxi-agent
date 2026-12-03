@@ -205,31 +205,50 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 	customCalls := make(map[string]*respCall)
 	emittedCalls := make(map[string]bool)
 	emittedReasoningSig := make(map[string]bool)
+	reasoningBlockByItem := make(map[string]int)
+	reasoningHasSummary := make(map[string]bool)
 	streamedTextByItem := make(map[string]*strings.Builder)
 	itemPhase := make(map[string]string)
 	textBlockByItem := make(map[string]int)
 	var totalStreamedText strings.Builder
 	var sawDeltaWithoutItemID bool
+	var anyReasoningDeltaStreamed bool
 	var terminal bool
 	var incomplete bool
 	finishReason := "stop"
 	reasoningBlockIdx := 0
 	reasoningActive := false
+	activeReasoningItemID := ""
+	pendingReasoningItemID := ""
 	hasReasoningDelta := false
 	needReasoningBreak := false
 	lastSummaryIdx := -1
 	textBlockIdx := 0
 	activeTextItemID := ""
+	pendingTextItemID := ""
 	activeTextBlockIdx := 0
-	ensureReasoningBlock := func() {
-		if reasoningActive {
-			return
+	ensureReasoningBlockForItem := func(itemID string) int {
+		if itemID == "" && pendingReasoningItemID != "" {
+			itemID = pendingReasoningItemID
 		}
-		reasoningBlockIdx++
-		reasoningActive = true
-		hasReasoningDelta = false
-		needReasoningBreak = false
-		lastSummaryIdx = -1
+		if itemID != "" {
+			if idx := reasoningBlockByItem[itemID]; idx > 0 {
+				return idx
+			}
+		}
+		if !reasoningActive {
+			reasoningBlockIdx++
+			reasoningActive = true
+			activeReasoningItemID = itemID
+			hasReasoningDelta = false
+			needReasoningBreak = false
+			lastSummaryIdx = -1
+		}
+		if itemID != "" {
+			reasoningBlockByItem[itemID] = reasoningBlockIdx
+			activeReasoningItemID = itemID
+		}
+		return reasoningBlockIdx
 	}
 	sealReasoningBlock := func() {
 		if !reasoningActive {
@@ -237,11 +256,14 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		}
 		emit(StreamEvent{Kind: EventThinkingEnd, BlockIndex: reasoningBlockIdx})
 		reasoningActive = false
+		activeReasoningItemID = ""
+		pendingReasoningItemID = ""
 		hasReasoningDelta = false
 		needReasoningBreak = false
 		lastSummaryIdx = -1
 	}
 	sealActiveTextBlock := func() {
+		pendingTextItemID = ""
 		if activeTextBlockIdx == 0 {
 			return
 		}
@@ -278,12 +300,19 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 	}
 	sealTextBlockForItem := func(itemID, phase string) {
 		phase = strings.TrimSpace(phase)
+		if itemID != "" && itemID == pendingTextItemID {
+			pendingTextItemID = ""
+		}
 		if itemID != "" && phase != "" {
 			itemPhase[itemID] = phase
 		}
 		idx := activeTextBlockIdx
 		if itemID != "" {
 			idx = textBlockByItem[itemID]
+			if idx == 0 && activeTextBlockIdx > 0 && activeTextItemID == "" {
+				idx = activeTextBlockIdx
+				textBlockByItem[itemID] = idx
+			}
 			if phase == "" {
 				phase = itemPhase[itemID]
 			}
@@ -371,7 +400,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		if emittedCalls[callID] {
 			return nil
 		}
-		if itemIncomplete && strings.TrimSpace(inputStr) == "" {
+		status, _ := item["status"].(string)
+		if status == "incomplete" || (allowIncomplete && status != "completed") {
 			emit(StreamEvent{Kind: EventTruncatedTool})
 			return nil
 		}
@@ -409,6 +439,9 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 			if d, _ := raw["delta"].(string); d != "" {
 				sealReasoningBlock()
 				itemID, _ := raw["item_id"].(string)
+				if itemID == "" && pendingTextItemID != "" {
+					itemID = pendingTextItemID
+				}
 				if itemID != "" {
 					sb := streamedTextByItem[itemID]
 					if sb == nil {
@@ -425,7 +458,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 			}
 		case "response.reasoning_summary_part.added":
 			sealActiveTextBlock()
-			ensureReasoningBlock()
+			itemID, _ := raw["item_id"].(string)
+			ensureReasoningBlockForItem(itemID)
 			if hasReasoningDelta {
 				needReasoningBreak = true
 			}
@@ -435,7 +469,8 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			if d, _ := raw["delta"].(string); d != "" {
 				sealActiveTextBlock()
-				ensureReasoningBlock()
+				itemID, _ := raw["item_id"].(string)
+				rIdx := ensureReasoningBlockForItem(itemID)
 				if eventType == "response.reasoning_summary_text.delta" {
 					if _, ok := raw["summary_index"]; ok {
 						idx := intFromAny(raw["summary_index"])
@@ -446,11 +481,15 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 					}
 				}
 				if needReasoningBreak {
-					emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: reasoningBlockIdx, Delta: "\n\n"})
+					emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: rIdx, Delta: "\n\n"})
 					needReasoningBreak = false
 				}
 				hasReasoningDelta = true
-				emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: reasoningBlockIdx, Delta: d})
+				anyReasoningDeltaStreamed = true
+				if activeReasoningItemID != "" {
+					reasoningHasSummary[activeReasoningItemID] = true
+				}
+				emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: rIdx, Delta: d})
 			}
 		case "response.output_item.added":
 			if item, ok := raw["item"].(map[string]any); ok {
@@ -464,10 +503,15 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 					if activeTextBlockIdx > 0 && itemID != "" && activeTextItemID != itemID {
 						sealActiveTextBlock()
 					}
+					if itemID != "" {
+						pendingTextItemID = itemID
+					}
 				case "reasoning":
 					sealActiveTextBlock()
 					sealReasoningBlock()
-					ensureReasoningBlock()
+					itemID, _ := item["id"].(string)
+					pendingReasoningItemID = itemID
+					ensureReasoningBlockForItem(itemID)
 				case "function_call":
 					sealActiveTextBlock()
 					sealReasoningBlock()
@@ -513,10 +557,11 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 				phase, _ := item["phase"].(string)
 				sealTextBlockForItem(itemID, phase)
 			case "reasoning":
+				itemID, _ := item["id"].(string)
 				if enc, _ := item["encrypted_content"].(string); enc != "" {
-					ensureReasoningBlock()
+					rIdx := ensureReasoningBlockForItem(itemID)
 					emittedReasoningSig[enc] = true
-					emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: reasoningBlockIdx, Delta: enc})
+					emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: rIdx, Delta: enc})
 				}
 				sealReasoningBlock()
 			case "function_call":
@@ -560,27 +605,40 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 								return err
 							}
 						case "reasoning":
+							itemID, _ := item["id"].(string)
 							enc, _ := item["encrypted_content"].(string)
 							if enc != "" && !emittedReasoningSig[enc] {
-								sealActiveTextBlock()
-								sealReasoningBlock()
-								ensureReasoningBlock()
-								if summaries, ok := item["summary"].([]any); ok {
-									var parts []string
-									for _, s := range summaries {
-										if sm, _ := s.(map[string]any); sm != nil {
-											if txt, _ := sm["text"].(string); txt != "" {
-												parts = append(parts, txt)
-											}
-										}
-									}
-									if joined := strings.Join(parts, "\n\n"); joined != "" {
-										emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: reasoningBlockIdx, Delta: joined})
+								existingIdx := 0
+								skipSummary := false
+								if itemID != "" && reasoningBlockByItem[itemID] > 0 {
+									existingIdx = reasoningBlockByItem[itemID]
+									skipSummary = reasoningHasSummary[itemID]
+								} else if reasoningBlockIdx == 1 && len(reasoningBlockByItem) == 0 && len(emittedReasoningSig) == 0 && anyReasoningDeltaStreamed {
+									existingIdx = 1
+									skipSummary = true
+									if itemID != "" {
+										reasoningBlockByItem[itemID] = 1
 									}
 								}
-								emittedReasoningSig[enc] = true
-								emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: reasoningBlockIdx, Delta: enc})
-								sealReasoningBlock()
+								if existingIdx > 0 {
+									if !skipSummary {
+										if joined := extractResponsesReasoningSummary(item); joined != "" {
+											emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: existingIdx, Delta: joined})
+										}
+									}
+									emittedReasoningSig[enc] = true
+									emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: existingIdx, Delta: enc})
+								} else {
+									sealActiveTextBlock()
+									sealReasoningBlock()
+									rIdx := ensureReasoningBlockForItem(itemID)
+									if joined := extractResponsesReasoningSummary(item); joined != "" {
+										emit(StreamEvent{Kind: EventThinkingDelta, BlockIndex: rIdx, Delta: joined})
+									}
+									emittedReasoningSig[enc] = true
+									emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: rIdx, Delta: enc})
+									sealReasoningBlock()
+								}
 							}
 						case "message":
 							itemID, _ := item["id"].(string)

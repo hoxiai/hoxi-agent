@@ -324,7 +324,7 @@ stepLoop:
 			pendingSteerResume = false
 			msgs = ensureValidTrailingRoleAfterSteerInterrupt(msgs)
 		}
-		if foldUnsignedToolSteps && !tailToolExchangeHasSignedThinking(msgs) {
+		if target.Protocol != llm.ProtocolOpenAIResponses && foldUnsignedToolSteps && !tailToolExchangeHasSignedThinking(msgs) {
 			var recovered bool
 			if msgs, recovered = recoverMessagesFromThinkingSignatureError(msgs); recovered {
 				tokenTracker.InvalidateAnchor(true)

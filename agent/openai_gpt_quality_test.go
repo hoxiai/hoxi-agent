@@ -649,3 +649,66 @@ func TestReviewFixesBlockOrderResource404BakedEffortAndModelSwitch(t *testing.T)
 		t.Fatalf("expected phase and tool signature cleared on model switch, got %+v", switched[0].Content)
 	}
 }
+
+func TestReviewBatch2TruncatedCustomToolDeltaWithoutItemIDAndReasoningBackfill(t *testing.T) {
+	// 1. Truncated non-empty custom_tool_call on response.incomplete must be dropped as EventTruncatedTool.
+	truncSSE := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ct_1","call_id":"call_trunc","name":"apply_patch"}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","item_id":"ct_1","delta":"*** Begin Patch\n*** Update File: a.go\n@@\n-old"}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ct_1","call_id":"call_trunc","name":"apply_patch","status":"incomplete","input":"*** Begin Patch\n*** Update File: a.go\n@@\n-old"}}`,
+		`data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"custom_tool_call","id":"ct_1","call_id":"call_trunc","name":"apply_patch","status":"incomplete","input":"*** Begin Patch\n*** Update File: a.go\n@@\n-old"}]}}`,
+	}, "\n\n") + "\n\n"
+	truncRes, err := collectStepStream(context.Background(), func() {}, newOpenAIDriver(true), io.NopCloser(strings.NewReader(truncSSE)), llm.StreamTarget{Protocol: llm.ProtocolOpenAIResponses}, 1, func(p string) string { return p + "_1" }, func(EngineEvent) {})
+	if err != nil {
+		t.Fatalf("collectStepStream truncated custom tool failed: %v", err)
+	}
+	if !truncRes.droppedTruncatedTool || len(truncRes.toolCalls) != 0 {
+		t.Fatalf("expected truncated custom_tool_call to be dropped without execution, got dropped=%v calls=%+v", truncRes.droppedTruncatedTool, truncRes.toolCalls)
+	}
+
+	// 2. output_text.delta omitting item_id still preserves phase per message item, and
+	//    response.completed reasoning backfill updates existing block 1 without duplicating summary or order.
+	gatewaySSE := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}`,
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"Plan step 1"}`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m1","phase":"commentary"}}`,
+		`data: {"type":"response.output_text.delta","delta":"Checking."}`,
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m1","phase":"commentary"}}`,
+		`data: {"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"m2","phase":"final_answer"}}`,
+		`data: {"type":"response.output_text.delta","delta":"All done."}`,
+		`data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"m2","phase":"final_answer"}}`,
+		`data: {"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Plan step 1"}],"encrypted_content":"enc_late_1"},{"type":"message","id":"m1","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},{"type":"message","id":"m2","phase":"final_answer","content":[{"type":"output_text","text":"All done."}]}],"usage":{"input_tokens":20,"output_tokens":10}}}`,
+	}, "\n\n") + "\n\n"
+	n := 0
+	gwRes, err := collectStepStream(context.Background(), func() {}, newOpenAIDriver(true), io.NopCloser(strings.NewReader(gatewaySSE)), llm.StreamTarget{Protocol: llm.ProtocolOpenAIResponses}, 1, func(p string) string {
+		n++
+		return fmt.Sprintf("%s_%d", p, n)
+	}, func(EngineEvent) {})
+	if err != nil {
+		t.Fatalf("collectStepStream gateway SSE failed: %v", err)
+	}
+	if len(gwRes.asstBlocks) != 3 {
+		t.Fatalf("expected exactly 3 blocks [thinking, commentary, final_answer] without duplicate reasoning, got %+v", gwRes.asstBlocks)
+	}
+	if gwRes.asstBlocks[0].Type != ContentThinking || gwRes.asstBlocks[0].Text != "Plan step 1" || gwRes.asstBlocks[0].Signature != "enc_late_1" {
+		t.Fatalf("expected reasoning block 0 updated in place with signature and no duplicate summary, got %+v", gwRes.asstBlocks[0])
+	}
+	if gwRes.asstBlocks[1].Type != ContentText || gwRes.asstBlocks[1].Phase != "commentary" || gwRes.asstBlocks[2].Type != ContentText || gwRes.asstBlocks[2].Phase != "final_answer" {
+		t.Fatalf("expected item_id-less deltas to preserve phases [commentary, final_answer], got %+v", gwRes.asstBlocks[1:])
+	}
+
+	// 3. emitSteerAbortedTool preserves blockOrder; :thinking alias suppresses effort on proxies.
+	var abortedEvt EngineEvent
+	out := emitSteerAbortedTool(1, ToolCall{ID: "c1", Name: "bash", Input: json.RawMessage(`{"command":"ls"}`), BlockOrder: 3}, "prt_1", "aborted", true, func(evt EngineEvent) {
+		abortedEvt = evt
+	})
+	if abortedEvt.Metadata["blockOrder"] != 3 || out.Metadata["blockOrder"] != 3 {
+		t.Fatalf("expected emitSteerAbortedTool to preserve blockOrder=3, got evt=%+v out=%+v", abortedEvt.Metadata, out.Metadata)
+	}
+	if got := openaiReasoningEffort(ModelRequest{Target: llm.StreamTarget{ModelID: "claude-opus:thinking", BaseURL: "https://proxy.example.com/v1"}, Effort: "high"}); got != "" {
+		t.Fatalf("expected :thinking proxy alias to omit effort, got %q", got)
+	}
+	if got := openaiReasoningEffort(ModelRequest{Target: llm.StreamTarget{ModelID: "gpt-6-max", BaseURL: "https://us.api.openai.com/v1"}, Effort: "high"}); got != "high" {
+		t.Fatalf("expected us.api.openai.com official host to keep effort, got %q", got)
+	}
+}

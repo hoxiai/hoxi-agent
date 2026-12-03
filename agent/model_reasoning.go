@@ -11,11 +11,11 @@ import (
 var (
 	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
 	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5|gpt-[567](?:\.\d+)?-chat)(?:$|[._:-])`)
-	proxyBakedEffortSuffixRe        = regexp.MustCompile(`(?i)-(?:low|medium|high|xhigh|max)$`)
+	proxyBakedEffortSuffixRe        = regexp.MustCompile(`(?i)(?:-(?:low|medium|high|xhigh|max)|:thinking)$`)
 )
 
 func hasProxyBakedEffortSuffixForTarget(target llm.StreamTarget) bool {
-	if isOfficialOpenAIResponsesHost(target) || isCodexBackendTarget(target) {
+	if isOfficialOpenAIResponsesHost(target) || isStrictOpenAIChatHost(target) || isCodexBackendTarget(target) {
 		return false
 	}
 	lower := strings.ToLower(strings.TrimSpace(target.ModelID))

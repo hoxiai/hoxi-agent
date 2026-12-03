@@ -216,6 +216,9 @@ func emitSteerAbortedTool(step int, call ToolCall, partID, msg string, skipped b
 	if call.Signature != "" {
 		meta["thoughtSignature"] = call.Signature
 	}
+	if call.BlockOrder > 0 {
+		meta["blockOrder"] = call.BlockOrder
+	}
 	emit(EngineEvent{
 		Kind:      EngineToolError,
 		Step:      step,
