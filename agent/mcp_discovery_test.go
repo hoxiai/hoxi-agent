@@ -104,3 +104,53 @@ func TestUnfilteredMCPListFallsBackToIndexWhenLarge(t *testing.T) {
 		t.Fatalf("a server-filtered listing must keep full schemas: %v", err)
 	}
 }
+
+func TestMCPToolDiscoveryEmptyCursorAndUnknownServerHint(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	SetMCPHTTPTransportForTest(mcpRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var rpc struct {
+			Method string
+			Params map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			t.Fatal(err)
+		}
+		switch rpc.Method {
+		case "initialize":
+			return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}`), nil
+		case "notifications/initialized":
+			return mcpJSONResp(202, nil, ""), nil
+		case "tools/list":
+			if _, hasCursor := rpc.Params["cursor"]; hasCursor {
+				t.Fatalf("empty cursor must not be forwarded in tools/list params: %+v", rpc.Params)
+			}
+			return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}`), nil
+		default:
+			t.Fatalf("unexpected method %s", rpc.Method)
+			return nil, nil
+		}
+	}))
+	defer SetMCPHTTPTransportForTest(nil)
+
+	tc := ToolContext{WorktreeDir: t.TempDir(), MCPConfig: func() map[string]any {
+		return map[string]any{"mcp": map[string]any{"catalog": map[string]any{"type": "remote", "url": "https://example.invalid/mcp", "oauth": false}}}
+	}}
+	tool := &mcpListToolsTool{}
+
+	// Empty string cursor + empty server (emitted by strict-schema OpenAI tool calls)
+	// must behave like an unfiltered listing rather than a pagination error.
+	res, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"","cursor":""}`))
+	if err != nil || !strings.Contains(res.Output, "## Server: catalog") {
+		t.Fatalf("expected empty cursor/server to list servers, got out=%q err=%v", res.Output, err)
+	}
+
+	// Non-empty cursor without a server must still be rejected.
+	if _, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"","cursor":"page-2"}`)); err == nil {
+		t.Fatal("expected non-empty cursor without server to fail")
+	}
+
+	// Unknown server filter must list configured server names to stop blind guessing.
+	if _, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"git"}`)); err == nil || !strings.Contains(err.Error(), "catalog") {
+		t.Fatalf("expected unknown server error to include configured server 'catalog', got: %v", err)
+	}
+}

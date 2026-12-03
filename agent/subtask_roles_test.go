@@ -451,3 +451,74 @@ func TestBuiltinReviewSubagentIsReadOnlyAndInheritsStrongModelInOrchestrator(t *
 		t.Fatalf("unexpected review subtask metadata: %+v", reviewStartMeta)
 	}
 }
+
+func TestReadOnlySubagentOmitsMCPListToolsEvenWhenMCPConfigured(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	wsDir := t.TempDir()
+
+	sc := &inspectableStreamClient{
+		responder: func(idx int, call recordedLLMCall) string {
+			if idx == 0 {
+				revArgs, _ := json.Marshal(map[string]any{
+					"subagent_type": "review",
+					"description":   "check diff",
+					"prompt":        "Review local changes",
+				})
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t_rev_mcp","function":{"name":"task","arguments":` + mustJSONString(string(revArgs)) + `}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+					`data: [DONE]`,
+				}, "\n") + "\n"
+			}
+			if strings.Contains(call.System, "Subagent role: review.") {
+				return "data: {\"choices\":[{\"delta\":{\"content\":\"Review ok.\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+			}
+			return "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+		},
+	}
+
+	eng := agent.NewDefaultEngine(sc)
+	err := eng.RunTurn(context.Background(), agent.TurnRequest{
+		SessionID:   "ses_review_mcp",
+		WorktreeDir: wsDir,
+		Mode:        "build",
+		ProviderID:  "openai",
+		ModelID:     "gpt-5",
+		UserPrompt:  "Review the workspace",
+		MCPConfig: func() map[string]any {
+			return map[string]any{
+				"mcp": map[string]any{
+					"docs": map[string]any{"type": "remote", "url": "https://example.invalid/mcp", "oauth": false},
+				},
+			}
+		},
+		Sink: agent.EventSinkFunc(func(agent.EngineEvent) {}),
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	sc.mu.Lock()
+	calls := append([]recordedLLMCall(nil), sc.calls...)
+	sc.mu.Unlock()
+
+	if len(calls) < 2 {
+		t.Fatalf("expected parent + review subagent calls, got %d", len(calls))
+	}
+	if !hasToolNamed(calls[0].ToolNames, "mcp_list_tools") || !hasToolNamed(calls[0].ToolNames, "mcp_call_tool") {
+		t.Fatalf("expected parent build turn to expose MCP tools, got %v", calls[0].ToolNames)
+	}
+	sawReview := false
+	for _, c := range calls {
+		if strings.Contains(c.System, "Subagent role: review.") {
+			sawReview = true
+			if hasToolNamed(c.ToolNames, "mcp_list_tools") || hasToolNamed(c.ToolNames, "mcp_call_tool") {
+				t.Fatalf("read-only review subagent must omit mcp_list_tools and mcp_call_tool, got %v", c.ToolNames)
+			}
+		}
+	}
+	if !sawReview {
+		t.Fatal("expected review subagent LLM call")
+	}
+}

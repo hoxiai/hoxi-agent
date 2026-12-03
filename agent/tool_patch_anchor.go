@@ -32,7 +32,60 @@ func parseEnvelopeHunkHeader(rawLine string) (anchor string, hasAnchor bool, isH
 	return rest, true, true
 }
 
+func foldContextSeekHunks(hunks []envelopeHunk) []envelopeHunk {
+	if len(hunks) < 2 {
+		return hunks
+	}
+	out := make([]envelopeHunk, 0, len(hunks))
+	var pendingAnchors []string
+	var pendingRaw []envelopeHunk
+	for _, h := range hunks {
+		if isPureContextSeekHunk(h) {
+			pendingRaw = append(pendingRaw, h)
+			pendingAnchors = append(pendingAnchors, h.anchors...)
+			for _, l := range h.lines {
+				if strings.TrimSpace(l.text) != "" {
+					pendingAnchors = append(pendingAnchors, l.text)
+				}
+			}
+			continue
+		}
+		if len(pendingAnchors) > 0 {
+			combined := make([]string, 0, len(pendingAnchors)+len(h.anchors))
+			combined = append(combined, pendingAnchors...)
+			combined = append(combined, h.anchors...)
+			h.anchors = combined
+			pendingAnchors = nil
+			pendingRaw = nil
+		}
+		out = append(out, h)
+	}
+	// Preserve any trailing pure-context hunks untouched so invalid trailing
+	// context lines are still verified against the file.
+	if len(pendingRaw) > 0 {
+		out = append(out, pendingRaw...)
+	}
+	return out
+}
+
+func isPureContextSeekHunk(h envelopeHunk) bool {
+	if h.eof || len(h.lines) == 0 {
+		return false
+	}
+	hasNonBlank := false
+	for _, l := range h.lines {
+		if l.prefix != ' ' {
+			return false
+		}
+		if strings.TrimSpace(l.text) != "" {
+			hasNonBlank = true
+		}
+	}
+	return hasNonBlank
+}
+
 func applyPatchHunks(src string, hunks []envelopeHunk) (string, error) {
+	hunks = foldContextSeekHunks(hunks)
 	lines := strings.Split(strings.TrimSuffix(src, "\n"), "\n")
 	if src == "" {
 		lines = nil
@@ -90,11 +143,148 @@ func linesMatchAt(lines, pattern []string, pos int, normalize func(string) strin
 	return true
 }
 
+func indentWidth(line string) int {
+	w := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			w++
+		case '\t':
+			w += 4
+		default:
+			return w
+		}
+	}
+	return w
+}
+
+func isBlockOpenerLine(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	last := trimmed[len(trimmed)-1]
+	return last == '{' || last == '(' || last == '[' || last == ':'
+}
+
+func isBlockCloserLine(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	switch trimmed[0] {
+	case '}', ')', ']':
+		return true
+	}
+	for _, kw := range []string{"fi", "done", "end", "esac"} {
+		if trimmed == kw || strings.HasPrefix(trimmed, kw+" ") || strings.HasPrefix(trimmed, kw+";") {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockContinuationLine(trimmed string) bool {
+	if !isBlockOpenerLine(trimmed) {
+		return false
+	}
+	if isBlockCloserLine(trimmed) {
+		return true
+	}
+	for _, kw := range []string{"else", "elif", "catch", "finally", "except"} {
+		if trimmed == kw+":" || strings.HasPrefix(trimmed, kw+" ") || strings.HasPrefix(trimmed, kw+"{") || strings.HasPrefix(trimmed, kw+"(") {
+			return true
+		}
+	}
+	return false
+}
+
+// anchorBlockEnd returns the exclusive end line index of the indentation-scoped
+// block starting at lines[ap]. When lines[ap] opens a block (or has indented
+// body lines), the scope ends right after its matching closing line or right
+// before the next sibling at <= baseIndent. When lines[ap] is a plain statement
+// inside an enclosing indented block, the scope extends until the enclosing
+// block dedents (< baseIndent).
+func anchorBlockEnd(lines []string, ap int) int {
+	if ap < 0 || ap >= len(lines) {
+		return len(lines)
+	}
+	baseIndent := indentWidth(lines[ap])
+	opensBlock := isBlockOpenerLine(strings.TrimSpace(lines[ap]))
+	sawIndented := false
+	plainStatement := false
+	for i := ap + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		ind := indentWidth(lines[i])
+		if ind > baseIndent {
+			if !plainStatement {
+				sawIndented = true
+			}
+			continue
+		}
+		if ind < baseIndent {
+			return i
+		}
+		// ind == baseIndent
+		if plainStatement {
+			continue
+		}
+		if isBlockContinuationLine(trimmed) {
+			sawIndented = true
+			continue
+		}
+		if isBlockCloserLine(trimmed) && (sawIndented || opensBlock) {
+			return i + 1
+		}
+		if sawIndented {
+			return i
+		}
+		// Plain sibling line at the same indent before any indented body:
+		// lines[ap] is a statement inside an enclosing block, not a block header,
+		// so keep scanning until the enclosing block dedents (< baseIndent).
+		if !opensBlock {
+			plainStatement = true
+			continue
+		}
+		return i
+	}
+	return len(lines)
+}
+
+func formatAmbiguousMatchErr(matches []int) error {
+	const maxShown = 6
+	shown := matches
+	suffix := ""
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+		suffix = ", ..."
+	}
+	parts := make([]string, len(shown))
+	for i, idx := range shown {
+		parts[i] = fmt.Sprintf("L%d", idx+1)
+	}
+	return fmt.Errorf("ambiguous match (%d locations: %s%s); add surrounding context lines or a '@@ <unique anchor>' header", len(matches), strings.Join(parts, ", "), suffix)
+}
+
 func findAnchorPositions(lines []string, anchor string, start int, preferImmediate bool) []int {
+	return findAnchorPositionsRange(lines, anchor, start, len(lines), preferImmediate)
+}
+
+func findAnchorPositionsRange(lines []string, anchor string, start, end int, preferImmediate bool) []int {
+	if end > len(lines) {
+		end = len(lines)
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start >= end {
+		return nil
+	}
 	for _, normalize := range envelopeNormalizers {
 		target := normalize(anchor)
 		var hits []int
-		for i := start; i < len(lines); i++ {
+		for i := start; i < end; i++ {
 			if normalize(lines[i]) == target {
 				if preferImmediate && i == start {
 					return []int{i}
@@ -113,7 +303,7 @@ func findAnchorPositions(lines []string, anchor string, start int, preferImmedia
 	trimmedTarget := strings.TrimSpace(anchor)
 	if len(trimmedTarget) >= minPrefixAnchorLen {
 		var hits []int
-		for i := start; i < len(lines); i++ {
+		for i := start; i < end; i++ {
 			if strings.HasPrefix(strings.TrimSpace(lines[i]), trimmedTarget) {
 				if preferImmediate && i == start {
 					return []int{i}
@@ -135,7 +325,16 @@ func findAnchorChainPositions(lines, anchors []string, cursor int) ([]int, strin
 		seen := make(map[int]bool)
 		var next []int
 		for _, prev := range candidates {
-			for _, hit := range findAnchorPositions(lines, anchor, prev+1, preferImmediate) {
+			var hits []int
+			if idx > 0 && prev >= 0 {
+				if blockEnd := anchorBlockEnd(lines, prev); blockEnd < len(lines) {
+					hits = findAnchorPositionsRange(lines, anchor, prev+1, blockEnd, preferImmediate)
+				}
+			}
+			if len(hits) == 0 {
+				hits = findAnchorPositionsRange(lines, anchor, prev+1, len(lines), preferImmediate)
+			}
+			for _, hit := range hits {
 				if !seen[hit] {
 					seen[hit] = true
 					next = append(next, hit)
@@ -178,7 +377,7 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 	}
 	if len(old) == 0 {
 		if len(anchorPositions) > 1 {
-			return -1, fmt.Errorf("hunk %d anchor %q: ambiguous match; add context lines", hunkNum, h.anchors[len(h.anchors)-1])
+			return -1, fmt.Errorf("hunk %d anchor %q: %w", hunkNum, h.anchors[len(h.anchors)-1], formatAmbiguousMatchErr(anchorPositions))
 		}
 		if h.eof {
 			return len(lines), nil
@@ -188,6 +387,17 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 
 	if len(anchorPositions) == 1 {
 		ap := anchorPositions[0]
+		if !h.eof {
+			if blockEnd := anchorBlockEnd(lines, ap); blockEnd < len(lines) {
+				matched, scopedErr := matchEnvelopeLinesRange(lines, old, ap+1, blockEnd, false, true)
+				if scopedErr == nil {
+					return matched, nil
+				}
+				if strings.Contains(scopedErr.Error(), "ambiguous") {
+					return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], scopedErr)
+				}
+			}
+		}
 		matched, err := matchEnvelopeLines(lines, old, ap+1, h.eof, true)
 		if err == nil {
 			return matched, nil
@@ -242,14 +452,14 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 				if linesMatchAt(lines, old, i, normalize) && !seen[i] {
 					seen[i] = true
 					matched = append(matched, i)
-					if len(matched) > 1 {
-						return -1, fmt.Errorf("hunk %d (%q): ambiguous match; add context lines", hunkNum, old[0])
-					}
 				}
 			}
 		}
 		if len(matched) == 1 {
 			return matched[0], nil
+		}
+		if len(matched) > 1 {
+			return -1, fmt.Errorf("hunk %d (%q): %w", hunkNum, old[0], formatAmbiguousMatchErr(matched))
 		}
 	}
 	if fbMatched, fbErr := matchEnvelopeLines(lines, old, cursor, h.eof, false); fbErr == nil {
@@ -262,25 +472,32 @@ func resolveEnvelopeHunkPos(lines []string, h envelopeHunk, cursor int, old []st
 
 // Prefer exact evidence. A weaker whitespace match must also be unique.
 func matchEnvelopeLines(lines, pattern []string, start int, eof, anchored bool) (int, error) {
-	last := len(lines) - len(pattern)
+	return matchEnvelopeLinesRange(lines, pattern, start, len(lines), eof, anchored)
+}
+
+func matchEnvelopeLinesRange(lines, pattern []string, start, end int, eof, anchored bool) (int, error) {
+	if end > len(lines) {
+		end = len(lines)
+	}
+	last := end - len(pattern)
 	if eof && last >= start {
 		start = last
 	}
 	for _, normalize := range envelopeNormalizers {
-		found := -1
+		var matches []int
 		for i := start; i <= last; i++ {
 			if linesMatchAt(lines, pattern, i, normalize) {
 				if anchored && i == start {
 					return i, nil
 				}
-				if found >= 0 {
-					return -1, fmt.Errorf("ambiguous match; add context lines")
-				}
-				found = i
+				matches = append(matches, i)
 			}
 		}
-		if found >= 0 {
-			return found, nil
+		if len(matches) == 1 {
+			return matches[0], nil
+		}
+		if len(matches) > 1 {
+			return -1, formatAmbiguousMatchErr(matches)
 		}
 	}
 	return -1, fmt.Errorf("did not match file contents")

@@ -14,7 +14,7 @@ type applyPatchTool struct{}
 func (t *applyPatchTool) Name() string     { return "apply_patch" }
 func (t *applyPatchTool) IsReadOnly() bool { return false }
 func (t *applyPatchTool) Description() string {
-	return "Apply a validated multi-file patch across workspace files and run deduplicated compiler diagnostics. Use paths relative to the active checkout, especially in an isolated worktree; do not target the original checkout or sibling repositories unless the task explicitly requires it. Prefer the count-free '*** Begin Patch' envelope format ('*** Update File: <path>', '*** Add File: <path>', '*** Delete File: <path>', '@@ <symbol/line anchor>', ' '/'+'/'-' lines, '*** End Patch') over unified diffs to avoid hunk line-count errors."
+	return "Apply a validated multi-file patch across workspace files and run deduplicated compiler diagnostics. Use paths relative to the active checkout, especially in an isolated worktree; do not target the original checkout or sibling repositories unless the task explicitly requires it. Prefer the count-free '*** Begin Patch' envelope format ('*** Update File: <path>', '*** Add File: <path>', '*** Delete File: <path>', '@@ <unique symbol/block anchor>', ' '/'+'/'-' lines, '*** End Patch') over unified diffs. Include a unique '@@ <anchor>' header or ~3 surrounding context lines for each hunk so repeated lines like '}' or 'return err' match unambiguously."
 }
 func (t *applyPatchTool) Parameters() map[string]any {
 	return map[string]any{

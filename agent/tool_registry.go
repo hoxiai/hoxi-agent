@@ -118,6 +118,11 @@ func (r *BuiltinToolRegistry) SpecsForTurn(mode string, subtaskDepth int) []Tool
 		if subtaskDepth > 0 && (name == "task" || name == "question" || name == "plan_consent" || name == "todowrite" || name == "todoread" || name == "skill" || name == "goal_report" || name == "hoxi_schedule") {
 			continue
 		}
+		// Read-only subagents cannot invoke mcp_call_tool (excluded in plan mode),
+		// so omit mcp_list_tools too to prevent fruitless server-discovery probing.
+		if subtaskDepth > 0 && planMode && name == "mcp_list_tools" {
+			continue
+		}
 		names = append(names, name)
 	}
 	sort.Strings(names)

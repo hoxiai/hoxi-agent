@@ -322,6 +322,195 @@ func TestEnvelopeAnchorFallbackSafeAcceptAndStrictReject(t *testing.T) {
 	})
 }
 
+func TestEnvelopeContextSeekAndScopedAnchoring(t *testing.T) {
+	t.Run("context-only seek hunk anchors closing brace inside function scope", func(t *testing.T) {
+		const goSrc = "" +
+			"package demo\n\n" +
+			"func first() string {\n" +
+			"\treturn \"a\"\n" +
+			"}\n\n" +
+			"func second() string {\n" +
+			"\treturn \"b\"\n" +
+			"}\n"
+		patch := "*** Begin Patch\n*** Update File: demo.go\n" +
+			"@@\n func first() string {\n" +
+			"@@\n }\n+\n+func between() string {\n+\treturn \"mid\"\n+}\n" +
+			"*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(goSrc, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected context-seek closing brace patch to succeed, got: %v", err)
+		}
+		want := "" +
+			"package demo\n\n" +
+			"func first() string {\n" +
+			"\treturn \"a\"\n" +
+			"}\n\n" +
+			"func between() string {\n" +
+			"\treturn \"mid\"\n" +
+			"}\n\n" +
+			"func second() string {\n" +
+			"\treturn \"b\"\n" +
+			"}\n"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("chained context-only seek hunks narrow closing brace inside nested block", func(t *testing.T) {
+		const goSrc = "" +
+			"package demo\n\n" +
+			"func handle() {\n" +
+			"\tif avail <= 0 {\n" +
+			"\t\treturn\n" +
+			"\t}\n" +
+			"\tscope := build()\n" +
+			"\tif other {\n" +
+			"\t\tnoop()\n" +
+			"\t}\n" +
+			"}\n\n" +
+			"func handle2() {\n" +
+			"\tscope := build()\n" +
+			"}\n"
+		patch := "*** Begin Patch\n*** Update File: demo.go\n" +
+			"@@\n \tif avail <= 0 {\n" +
+			"@@\n \t}\n" +
+			"@@\n-\tscope := build()\n+\tscope := buildChecked()\n" +
+			"*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(goSrc, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected chained context-seek patch to succeed, got: %v", err)
+		}
+		if !strings.Contains(got, "\t}\n\tscope := buildChecked()\n") || !strings.Contains(got, "func handle2() {\n\tscope := build()\n}") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("multiline signature context-seek disambiguates identical bodies across sibling functions", func(t *testing.T) {
+		const tsSrc = "" +
+			"export function flushEditing(\n" +
+			"  sessionID: string,\n" +
+			"): string | null {\n" +
+			"  const entry = map.get(sessionID);\n" +
+			"  if (!entry) return null;\n" +
+			"  map.delete(sessionID);\n" +
+			"  return entry;\n" +
+			"}\n\n" +
+			"export function commitEditing(\n" +
+			"  sessionID: string,\n" +
+			"): string | null {\n" +
+			"  const entry = map.get(sessionID);\n" +
+			"  if (!entry) return null;\n" +
+			"  map.delete(sessionID);\n" +
+			"  return entry;\n" +
+			"}\n"
+		patch := "*** Begin Patch\n*** Update File: queue.ts\n" +
+			"@@\n export function flushEditing(\n" +
+			"@@\n   const entry = map.get(sessionID);\n   if (!entry) return null;\n-  map.delete(sessionID);\n+  clearEdit(sessionID);\n" +
+			"@@\n export function commitEditing(\n" +
+			"@@\n   const entry = map.get(sessionID);\n   if (!entry) return null;\n-  map.delete(sessionID);\n+  clearEdit(sessionID);\n" +
+			"*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(tsSrc, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected multiline signature context-seek patch to succeed, got: %v", err)
+		}
+		if strings.Count(got, "clearEdit(sessionID);") != 2 || strings.Contains(got, "map.delete(sessionID);") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("strictly rejects ambiguity inside the same anchored block and reports line numbers", func(t *testing.T) {
+		const dupInBlock = "" +
+			"func same() error {\n" +
+			"\tif a {\n" +
+			"\t\treturn err\n" +
+			"\t}\n" +
+			"\tif b {\n" +
+			"\t\treturn err\n" +
+			"\t}\n" +
+			"\treturn nil\n" +
+			"}\n"
+		patch := "*** Begin Patch\n*** Update File: dup.go\n" +
+			"@@ func same() error {\n" +
+			"-\t\treturn err\n" +
+			"+\t\treturn wrap(err)\n" +
+			"*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		_, err = applyPatchHunks(dupInBlock, ops[0].hunks)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous match") || !strings.Contains(err.Error(), "L3") || !strings.Contains(err.Error(), "L6") {
+			t.Fatalf("expected ambiguous error with L3 and L6, got: %v", err)
+		}
+	})
+
+	t.Run("unanchored duplicate hunk still rejected with line numbers", func(t *testing.T) {
+		const dupSrc = "a\nrepeat\nb\nrepeat\nc\n"
+		patch := "*** Begin Patch\n*** Update File: dup.txt\n@@\n-repeat\n+fixed\n*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		_, err = applyPatchHunks(dupSrc, ops[0].hunks)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous match") || !strings.Contains(err.Error(), "L2") || !strings.Contains(err.Error(), "L4") {
+			t.Fatalf("expected ambiguous error citing L2 and L4, got: %v", err)
+		}
+	})
+
+	t.Run("plain statement anchor spans sibling nested blocks within enclosing function", func(t *testing.T) {
+		const goSrc = "" +
+			"func first() {\n" +
+			"\tinitFirst()\n" +
+			"\tif ok {\n" +
+			"\t\tnoop()\n" +
+			"\t}\n" +
+			"\tfinish()\n" +
+			"}\n\n" +
+			"func second() {\n" +
+			"\tfinish()\n" +
+			"}\n"
+		patch := "*** Begin Patch\n*** Update File: demo.go\n" +
+			"@@\n \tinitFirst()\n" +
+			"@@\n-\tfinish()\n+\tfinishFirst()\n" +
+			"*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, err := applyPatchHunks(goSrc, ops[0].hunks)
+		if err != nil {
+			t.Fatalf("expected plain statement anchor to reach sibling finish() inside first(), got: %v", err)
+		}
+		if !strings.Contains(got, "\tfinishFirst()\n}\n\nfunc second() {\n\tfinish()\n}") {
+			t.Fatalf("unexpected patched output:\n%s", got)
+		}
+	})
+
+	t.Run("trailing unmatched pure-context hunk is still rejected", func(t *testing.T) {
+		const src = "line one\nline two\n"
+		patch := "*** Begin Patch\n*** Update File: a.txt\n@@\n-line one\n+line 1\n@@\n missing trailing context\n*** End Patch"
+		ops, err := parseMultiFilePatch(patch)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := applyPatchHunks(src, ops[0].hunks); err == nil || !strings.Contains(err.Error(), "did not match") {
+			t.Fatalf("expected trailing invalid pure-context hunk to be rejected, got: %v", err)
+		}
+	})
+}
+
 func TestCodeIndexPromptGuidanceBeforeLargeFullFileReads(t *testing.T) {
 	for _, preferApplyPatch := range []bool{false, true} {
 		prompt := buildNativeGuidanceBlockForTarget("build", 0, nil, false, preferApplyPatch)

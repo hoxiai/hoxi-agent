@@ -38,7 +38,8 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 	filter := strings.TrimSpace(args.Server)
 
 	params := map[string]any{}
-	if args.Cursor != nil {
+	hasCursor := args.Cursor != nil && strings.TrimSpace(*args.Cursor) != ""
+	if hasCursor {
 		if filter == "" {
 			return ToolOutput{Title: t.Name()}, fmt.Errorf("an MCP server is required with a pagination cursor")
 		}
@@ -98,7 +99,7 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		full.WriteString(header)
 		compact.WriteString(header)
 		if next := listPayload.NextCursor; next != nil {
-			if args.Cursor != nil && *next == *args.Cursor {
+			if hasCursor && *next == *args.Cursor {
 				return ToolOutput{Title: srv.Name}, fmt.Errorf("incomplete MCP tool list from %s: repeated continuation cursor", srv.Name)
 			}
 			continuation, _ := json.Marshal(map[string]string{"server": srv.Name, "cursor": *next})
@@ -122,7 +123,11 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		out = compact.String() + "Schemas omitted because the full listing is large. Call mcp_list_tools with {\"server\": \"<name>\"} to get parameter schemas before mcp_call_tool.\n"
 	}
 	if matched == 0 {
-		return ToolOutput{Title: filter, IsError: true}, fmt.Errorf("MCP server %q not found", filter)
+		names := make([]string, 0, len(servers))
+		for _, srv := range servers {
+			names = append(names, srv.Name)
+		}
+		return ToolOutput{Title: filter, IsError: true}, fmt.Errorf("MCP server %q not found (configured: %s)", filter, strings.Join(names, ", "))
 	}
 	return ToolOutput{
 		Title:  fmt.Sprintf("%d MCP server(s)", matched),
