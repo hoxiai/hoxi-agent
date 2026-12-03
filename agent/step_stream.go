@@ -12,6 +12,27 @@ import (
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
+var errEmptyModelReply = errors.New("model returned no reply text or tool calls")
+
+type exhaustedEmptyReplyError struct{ cause error }
+
+func (e exhaustedEmptyReplyError) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("retry after empty model reply failed: %v", e.cause)
+	}
+	return errEmptyModelReply.Error() + " after retry"
+}
+
+// NoTurnReplay lets hosts surface this error without resending the whole turn.
+func (exhaustedEmptyReplyError) NoTurnReplay() {}
+
+func emptyReplyRecoveryFailure(ctx context.Context, cause error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return exhaustedEmptyReplyError{cause}
+}
+
 type stepStreamResult struct {
 	asstBlocks           []ContentBlock
 	toolCalls            []ToolCall
@@ -24,6 +45,29 @@ type stepStreamResult struct {
 	chantingInThinking   bool
 	chantingSnippet      string
 	usage                *TokenUsage
+}
+
+// An explicit finish frame can contain just usage or reasoning. Neither is a
+// final answer. Keep truncation and filtering on their dedicated recovery paths.
+func (r stepStreamResult) emptyFinalReply() bool {
+	if len(r.toolCalls) > 0 || isTruncatedFinishReason(r.stepFinish) || strings.EqualFold(r.stepFinish, "content_filter") {
+		return false
+	}
+	return !r.hasReplyText()
+}
+
+func (r stepStreamResult) hasReplyText() bool {
+	for _, block := range r.asstBlocks {
+		if block.Type == ContentText && strings.TrimSpace(block.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) noteEmptyReply(ctx context.Context, target llm.StreamTarget, latency time.Duration, step int, r stepStreamResult, emit func(EngineEvent)) {
+	e.reportStreamOutcome(ctx, target, latency, errEmptyModelReply)
+	discardAbortedThinkingParts(step, r.emittedThinkPartIDs, emit)
 }
 
 type thinkSegment struct {

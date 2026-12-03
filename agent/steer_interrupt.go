@@ -261,6 +261,21 @@ type steerTurnState struct {
 	emit                func(EngineEvent)
 }
 
+// applyQueuedClosingSteer checks steering even for drain-only SDK clients when
+// the model reaches a no-tools response (including an empty attempt).
+func (e *Engine) applyQueuedClosingSteer(st steerTurnState) bool {
+	steered := drainSteerMessages(st.req.Steer)
+	if len(steered) == 0 {
+		return false
+	}
+	*st.msgs = appendCanonicalMessages(*st.msgs, steered...)
+	e.applySteerConfigUpdate(st)
+	if st.step == *st.maxSteps {
+		*st.maxSteps++
+	}
+	return true
+}
+
 // applySteerConfigUpdate applies live mode, model/provider, and effort updates
 // attached to drained user steering without restarting the turn.
 func (e *Engine) applySteerConfigUpdate(st steerTurnState) {

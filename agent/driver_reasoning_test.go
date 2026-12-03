@@ -96,7 +96,8 @@ type outputBudgetClient struct {
 func (c *outputBudgetClient) ResolveStreamTarget(_, _ string) llm.StreamTarget { return c.target }
 func (c *outputBudgetClient) OpenStream(_ context.Context, req llm.StreamHTTPRequest) (*http.Response, error) {
 	c.body = req.Body
-	return &http.Response{Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}, nil
+	const reply = `data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	return &http.Response{Body: io.NopCloser(strings.NewReader(reply))}, nil
 }
 
 func TestEngineHonorsModelOutputLimit(t *testing.T) {

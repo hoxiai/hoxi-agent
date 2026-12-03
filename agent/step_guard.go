@@ -3,13 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/hoxiai/hoxi-agent/llm"
 )
 
 const (
@@ -289,31 +288,27 @@ func maybeAppendStepBudgetNotice(step, maxSteps int, results []ToolOutput) {
 	}
 }
 
+var errFinalizerSteered = errors.New("tool-free finalizer yielded to steering")
+
 // runGracefulFinalizeStep runs one final tool-free synthesis turn when the agent
 // exhausts its step budget while still requesting tools, streaming a clean
 // progress & handoff summary instead of aborting the turn with an error.
 func (e *Engine) runGracefulFinalizeStep(
 	ctx context.Context,
-	drv ModelDriver,
-	target llm.StreamTarget,
-	req TurnRequest,
-	systemPrompt string,
-	msgs []Message,
-	toolSpecs []ToolSpec,
+	st steerTurnState,
 	maxOut int,
-	compactLimit int,
-	thresholds turnContextThresholds,
-	tokenTracker *contextTokenTracker,
-	stepBudget int,
-	effectiveEffort string,
 	foldUnsignedToolSteps bool,
-	turnState *string,
+	emptyReplyRetried *bool,
 	nextPartID func(string) string,
-	emit func(EngineEvent),
-) ([]ContentBlock, bool) {
-	if ctx.Err() != nil {
-		return nil, false
+) ([]ContentBlock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if e.applyFinalizerSteering(st) {
+		return nil, errFinalizerSteered
+	}
+	drv, target, req, systemPrompt, msgs := *st.drv, *st.target, st.req, *st.systemPrompt, *st.msgs
+	stepBudget, emit := st.step, st.emit
 	finalMsgs := make([]Message, 0, len(msgs)+1)
 	finalMsgs = append(finalMsgs, msgs...)
 	finalMsgs = append(finalMsgs, Message{
@@ -331,7 +326,7 @@ func (e *Engine) runGracefulFinalizeStep(
 	}
 	systemSuffix := strings.TrimSpace(req.SystemSuffix)
 	fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
-	finalMsgs, _ = e.applyCompactWithBudget(finalMsgs, fullSystem, req.WorktreeDir, toolSpecs, compactLimit, thresholds, tokenTracker)
+	finalMsgs, _ = e.applyCompactWithBudget(finalMsgs, fullSystem, req.WorktreeDir, *st.toolSpecs, *st.compactLimit, *st.contextThresholds, st.tokenTracker)
 	httpReq, err := drv.BuildRequest(ModelRequest{
 		SessionID:    req.SessionID,
 		CacheKey:     req.CacheKey,
@@ -341,31 +336,71 @@ func (e *Engine) runGracefulFinalizeStep(
 		Messages:     finalMsgs,
 		Tools:        nil,
 		MaxTokens:    maxOut,
-		Effort:       effectiveEffort,
+		Effort:       *st.effectiveEffort,
 	})
 	if err != nil {
-		return nil, false
+		return nil, nil // Preserve the step-limit error if synthesis could not be started.
 	}
-	openStarted := time.Now()
-	stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
-	defer cancelStepStream()
-	resp, openErr := e.openTurnStream(stepStreamCtx, httpReq, turnState)
-	headerLatency := time.Since(openStarted)
-	if openErr != nil {
-		return nil, false
-	}
-
 	step := stepBudget + 1
-	streamed, parseErr := collectStepStream(stepStreamCtx, cancelStepStream, drv, resp.Body, target, step, nextPartID, emit)
-	_ = resp.Body.Close()
-	if parseErr != nil {
-		e.reportStreamOutcome(ctx, target, time.Since(openStarted), parseErr)
-		return nil, false
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		openStarted := time.Now()
+		stepStreamCtx, cancelStepStream := context.WithCancel(ctx)
+		resp, openErr := e.openTurnStream(stepStreamCtx, httpReq, st.localCodexTurnState)
+		headerLatency := time.Since(openStarted)
+		if openErr != nil {
+			cancelStepStream()
+			if attempt > 0 {
+				return nil, emptyReplyRecoveryFailure(ctx, openErr)
+			}
+			return nil, ctx.Err()
+		}
+		streamed, parseErr := collectStepStream(stepStreamCtx, cancelStepStream, drv, resp.Body, target, step, nextPartID, emit)
+		_ = resp.Body.Close()
+		cancelStepStream()
+		if parseErr != nil {
+			e.reportStreamOutcome(ctx, target, time.Since(openStarted), parseErr)
+			if attempt > 0 {
+				return nil, emptyReplyRecoveryFailure(ctx, parseErr)
+			}
+			return nil, ctx.Err()
+		}
+		if streamed.emptyFinalReply() {
+			e.noteEmptyReply(ctx, target, headerLatency, step, streamed, emit)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if e.applyFinalizerSteering(st) {
+				return nil, errFinalizerSteered
+			}
+			if !*emptyReplyRetried {
+				*emptyReplyRetried = true
+				continue
+			}
+			return nil, emptyReplyRecoveryFailure(ctx, nil)
+		}
+		e.reportStreamOutcome(ctx, target, headerLatency, nil)
+		if !streamed.hasReplyText() {
+			if attempt > 0 {
+				return nil, emptyReplyRecoveryFailure(ctx, fmt.Errorf("model returned no text for the tool-free summary"))
+			}
+			return nil, ctx.Err()
+		}
+		return finishGracefulFinalizeStep(streamed, step, emit), nil
 	}
-	e.reportStreamOutcome(ctx, target, headerLatency, nil)
-	if streamed.visibleTextLen == 0 {
-		return nil, false
+}
+
+func (e *Engine) applyFinalizerSteering(st steerTurnState) bool {
+	if st.req.SubtaskDepth > 0 && hasPendingSteer(st.req.yieldOnParentSteer) {
+		*st.maxSteps = max(*st.maxSteps, st.step+1)
+		return true
 	}
+	return e.applyQueuedClosingSteer(st)
+}
+
+func finishGracefulFinalizeStep(streamed stepStreamResult, step int, emit func(EngineEvent)) []ContentBlock {
 	outFinish := "stop"
 	if isTruncatedFinishReason(streamed.stepFinish) {
 		outFinish = "length"
@@ -380,5 +415,12 @@ func (e *Engine) runGracefulFinalizeStep(
 		}
 		finalBlocks = append(finalBlocks, b)
 	}
-	return finalBlocks, true
+	return finalBlocks
+}
+
+func appendAssistantBlocks(msgs []Message, blocks []ContentBlock) []Message {
+	if len(blocks) == 0 {
+		return msgs
+	}
+	return append(msgs, Message{Role: RoleAssistant, Content: blocks})
 }

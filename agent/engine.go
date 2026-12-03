@@ -344,6 +344,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	proactiveCompactionFailures := 0
 	truncationRecoveries := 0
 	chantingRecoveries := 0
+	emptyReplyRetried := false
 	foldUnsignedToolSteps := false
 	effectiveEffort := req.Effort
 	effectiveFast := req.FastMode && req.SubtaskDepth == 0
@@ -364,6 +365,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		localCodexTurnState: &localCodexTurnState,
 		agentMap:            agentMap, cfgDoc: cfgDoc, externalCollab: externalCollab, emit: emit,
 	}
+stepLoop:
 	for step := 1; step <= maxSteps; step++ {
 		steerState.step = step
 		if ctx.Err() != nil {
@@ -445,7 +447,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 
 		var streamed stepStreamResult
-		var stepErr error
 		stepThinkingRecovered := false
 
 		tryRecoverThinkingSignature := func(cause error) bool {
@@ -474,10 +475,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 
 		postThinkingRetries := 0
 		interruptedBySteer := false
+		recoveringEmptyReply := false
 		for attempt := 0; ; attempt++ {
-			if ctx.Err() == nil && hasPendingSteer(watchSteer) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if hasPendingSteer(watchSteer) {
 				interruptedBySteer = true
-				stepErr = nil
 				break
 			}
 			openStarted := time.Now()
@@ -486,6 +490,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			headerLatency := time.Since(openStarted)
 			if openErr != nil {
 				cancelStepStream()
+				if recoveringEmptyReply {
+					return emptyReplyRecoveryFailure(ctx, openErr)
+				}
 				if target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, openErr) {
 					localCodexTurnState = ""
 					target.Protocol = llm.ProtocolOpenAI
@@ -539,7 +546,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 						continue
 					}
 				}
-				stepErr = openErr
 				if ctx.Err() == nil {
 					if dec := e.planStepRetry(openErr, attempt+1, totalRetryWait, time.Now()); dec.shouldRetry {
 						if llm.IsHTTP2ProtocolError(openErr) {
@@ -550,7 +556,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 						}
 						if ctx.Err() == nil && hasPendingSteer(watchSteer) {
 							interruptedBySteer = true
-							stepErr = nil
 							break
 						}
 						totalRetryWait += dec.delay
@@ -569,16 +574,38 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			})
 			_ = resp.Body.Close()
 			cancelStepStream()
+			if parseErr == nil && streamed.emptyFinalReply() {
+				e.noteEmptyReply(ctx, target, headerLatency, step, streamed, emit)
+				streamed = stepStreamResult{}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if hasPendingSteer(watchSteer) {
+					interruptedBySteer = true
+					break
+				}
+				if e.applyQueuedClosingSteer(steerState) {
+					continue stepLoop
+				}
+				if emptyReplyRetried {
+					return emptyReplyRecoveryFailure(ctx, nil)
+				}
+				emptyReplyRetried, recoveringEmptyReply = true, true
+				// Retry only this model request, retaining the completed tool results in its input.
+				continue
+			}
 			if parseErr == nil {
 				e.reportStreamOutcome(ctx, target, headerLatency, nil)
-				stepErr = nil
 				break
+			}
+			if recoveringEmptyReply {
+				e.reportStreamOutcome(ctx, target, time.Since(openStarted), parseErr)
+				return emptyReplyRecoveryFailure(ctx, parseErr)
 			}
 			if streamed.chantingLoop && ctx.Err() == nil {
 				if canRecoverThinkingChant(streamed, chantingRecoveries, step, maxSteps) {
 					chantingRecoveries++
 					msgs = appendThinkingChantRecoveryMessages(msgs)
-					stepErr = nil
 					break
 				}
 				return parseErr
@@ -621,7 +648,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 					continue
 				}
 			}
-			stepErr = parseErr
 			// Safe automatic retry boundary: retry before any visible text is
 			// streamed to consumers (including bounded retries after thinking-only
 			// or tool-argument stream drops, discarding aborted reasoning parts);
@@ -644,7 +670,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 					}
 					if ctx.Err() == nil && hasPendingSteer(watchSteer) {
 						interruptedBySteer = true
-						stepErr = nil
 						break
 					}
 					totalRetryWait += dec.delay
@@ -669,9 +694,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 			}
 			continue
 		}
-		if stepErr != nil {
-			return stepErr
-		}
 		if streamed.chantingLoop {
 			continue
 		}
@@ -683,9 +705,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		if len(streamed.toolCalls) > 0 {
 			streamed.asstBlocks, streamed.toolCalls = disambiguateToolCallIDs(msgs, streamed.asstBlocks, streamed.toolCalls)
 		}
-		if len(streamed.asstBlocks) > 0 {
-			msgs = append(msgs, Message{Role: RoleAssistant, Content: streamed.asstBlocks})
-		}
+		msgs = appendAssistantBlocks(msgs, streamed.asstBlocks)
 
 		if len(streamed.toolCalls) == 0 {
 			if isTruncatedFinishReason(streamed.stepFinish) {
@@ -719,18 +739,12 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 				emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "content_filter"})
 				return nil
 			}
-			if steered := drainSteerMessages(req.Steer); len(steered) > 0 {
-				msgs = appendCanonicalMessages(msgs, steered...)
-				e.applySteerConfigUpdate(steerState)
-				if step == maxSteps {
-					maxSteps++
-				}
+			if e.applyQueuedClosingSteer(steerState) {
 				continue
 			}
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 			return nil
 		}
-
 		for _, wire := range streamed.toolCalls {
 			call, _ := resolveHostProxy(wire)
 			if isEphemeralScreenshotTool(call.Name) {
@@ -771,15 +785,14 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		if promoteToBuild {
 			e.promoteTurnModeToBuild(steerState)
 		}
-		if step == maxSteps && hasPendingSteer(req.Steer) {
-			maxSteps++
-		}
 		if step == maxSteps {
-			if finalBlocks, ok := e.runGracefulFinalizeStep(ctx, drv, target, req, systemPrompt, msgs, toolSpecs, maxOut, compactLimit, contextThresholds, tokenTracker, maxSteps, effectiveEffort, foldUnsignedToolSteps, &localCodexTurnState, nextPartID, emit); ok {
-				if len(finalBlocks) > 0 {
-					msgs = append(msgs, Message{Role: RoleAssistant, Content: finalBlocks})
-				}
-				return nil
+			finalBlocks, err := e.runGracefulFinalizeStep(ctx, steerState, maxOut, foldUnsignedToolSteps, &emptyReplyRetried, nextPartID)
+			if err == errFinalizerSteered {
+				continue
+			}
+			if len(finalBlocks) > 0 || err != nil {
+				msgs = appendAssistantBlocks(msgs, finalBlocks)
+				return err
 			}
 		}
 	}
