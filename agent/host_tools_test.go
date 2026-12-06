@@ -202,8 +202,8 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	}
 	ciProps, _ := ciTool.Parameters()["properties"].(map[string]any)
 	ciEnum, _ := ciProps["action"].(map[string]any)["enum"].([]string)
-	if len(ciEnum) != 8 || ciEnum[0] != "map" {
-		t.Fatalf("expected 8 hoxi_code_index actions starting with map, got %v", ciEnum)
+	if len(ciEnum) != 12 || ciEnum[0] != "map" {
+		t.Fatalf("expected 12 hoxi_code_index actions starting with map, got %v", ciEnum)
 	}
 
 	// Verify Anthropic Messages API receives all tool_result blocks BEFORE image media blocks

@@ -12,7 +12,7 @@ type hoxiCodeIndexTool struct{}
 func (t *hoxiCodeIndexTool) Name() string     { return "hoxi_code_index" }
 func (t *hoxiCodeIndexTool) IsReadOnly() bool { return true }
 func (t *hoxiCodeIndexTool) Description() string {
-	return "Navigate workspace code efficiently via the worktree-scoped knowledge graph—prefer this before full-file reads on large files or broad grep scans. Use action='search' to locate symbols/concepts, action='context' to fetch a symbol's source, callees, callers, blast radius, and tests in 1 call, action='inspect' for targeted symbol/line windows, or action='map' for a PageRank-ordered architectural overview of hub files and key symbols."
+	return "Worktree code graph & LSP navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, or LSP definition/hover/implementations/diagnostics."
 }
 func (t *hoxiCodeIndexTool) Parameters() map[string]any {
 	return map[string]any{
@@ -20,18 +20,19 @@ func (t *hoxiCodeIndexTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "refresh"},
-				"description": "map | context | search | inspect | callers | callees | impact | refresh",
+				"enum":        []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "definition", "hover", "implementations", "diagnostics", "refresh"},
+				"description": "map|context|search|inspect|callers|callees|impact|definition|hover|implementations|diagnostics|refresh",
 			},
-			"query":        map[string]any{"type": "string", "description": "Symbol or keyword query for map focus, search, or context"},
-			"symbol":       map[string]any{"type": "string", "description": "Symbol name for context, inspect, callers, callees, or impact"},
-			"path":         map[string]any{"type": "string", "description": "Relative file path (context/inspect/callers/callees/impact) or directory prefix (map/search)"},
-			"startLine":    map[string]any{"type": "integer", "description": "1-based start line for inspect"},
+			"query":        map[string]any{"type": "string", "description": "Query for map/search/context"},
+			"symbol":       map[string]any{"type": "string", "description": "Symbol name"},
+			"path":         map[string]any{"type": "string", "description": "Relative file path or dir prefix"},
+			"startLine":    map[string]any{"type": "integer", "description": "1-based start line"},
 			"endLine":      map[string]any{"type": "integer", "description": "1-based end line for inspect"},
-			"contextLines": map[string]any{"type": "integer", "description": "Extra context lines for inspect or context (default 5, max 30)"},
-			"depth":        map[string]any{"type": "integer", "description": "Call graph depth for impact (default 2, max 3)"},
-			"limit":        map[string]any{"type": "integer", "description": "Max files/hits for map, search, callers, callees, or impact (default 12-16)"},
-			"refresh":      map[string]any{"type": "boolean", "description": "Refresh worktree index before map or search"},
+			"column":       map[string]any{"type": "integer", "description": "Optional 1-based column for LSP"},
+			"contextLines": map[string]any{"type": "integer", "description": "Extra context lines (default 5, max 30)"},
+			"depth":        map[string]any{"type": "integer", "description": "Impact depth (default 2, max 3)"},
+			"limit":        map[string]any{"type": "integer", "description": "Max hits (default 12-16)"},
+			"refresh":      map[string]any{"type": "boolean", "description": "Refresh index first"},
 		},
 		"required": []string{"action"},
 	}

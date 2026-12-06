@@ -236,7 +236,12 @@ func applyProgressiveEdit(src, oldStr, newStr string, replaceAll bool) (string, 
 		trimmedMatch = len(spans) > 0
 	}
 	if len(spans) == 0 {
-		return "", 0, fmt.Errorf("oldString not found in file; read the target lines first to confirm exact content")
+		spans = findMatches(normalizePatchUnicodePunct)
+		trimmedMatch = len(spans) > 0
+	}
+	if len(spans) == 0 {
+		hint := editMismatchHint(srcLines, oldLines)
+		return "", 0, fmt.Errorf("oldString not found in file; read the target lines first to confirm exact content%s", hint)
 	}
 	if len(spans) > 1 && !replaceAll {
 		var lineNums []string
@@ -542,4 +547,95 @@ func buildSingleFileDiffMeta(worktreeDir, targetAbs, before, after string) map[s
 		"filepath": targetAbs,
 		"filediff": fd,
 	}
+}
+
+// editMismatchHint locates the closest region in srcLines when edit/multiedit
+// fails to match oldLines, saving a wasted read round-trip.
+func editMismatchHint(srcLines, oldLines []string) string {
+	if len(srcLines) == 0 || len(oldLines) == 0 {
+		return ""
+	}
+	const (
+		maxScanLines   = 8000
+		maxQueryLines  = 12
+		maxHintLines   = 10
+		maxHintBytes   = 900
+		maxPreviewCols = 140
+	)
+	type queryLine struct {
+		offset int
+		norm   string
+	}
+	var queries []queryLine
+	for i, l := range oldLines {
+		n := normalizePatchUnicodePunct(l)
+		if n == "" || len(n) < 3 {
+			continue
+		}
+		queries = append(queries, queryLine{offset: i, norm: n})
+		if len(queries) >= maxQueryLines {
+			break
+		}
+	}
+	if len(queries) == 0 {
+		return ""
+	}
+
+	limit := min(len(srcLines), maxScanLines)
+	normSrc := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		normSrc[i] = normalizePatchUnicodePunct(srcLines[i])
+	}
+
+	// Score candidate window starts aligned to each query line.
+	scores := make(map[int]int)
+	for _, q := range queries {
+		for i := 0; i < limit; i++ {
+			cand := normSrc[i]
+			if cand == "" {
+				continue
+			}
+			pts := 0
+			if cand == q.norm {
+				pts = 3
+			} else if len(q.norm) >= 8 && len(cand) >= 8 && (strings.Contains(cand, q.norm) || strings.Contains(q.norm, cand)) {
+				pts = 1
+			}
+			if pts == 0 {
+				continue
+			}
+			winStart := max(0, i-q.offset)
+			scores[winStart] += pts
+		}
+	}
+
+	bestStart := -1
+	bestScore := 0
+	for start, score := range scores {
+		if score > bestScore || (score == bestScore && (bestStart < 0 || start < bestStart)) {
+			bestScore = score
+			bestStart = start
+		}
+	}
+	if bestStart < 0 || bestScore < 2 {
+		return ""
+	}
+
+	span := min(max(len(oldLines)+2, 5), maxHintLines)
+	from := max(0, bestStart-1)
+	to := min(len(srcLines), from+span)
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nClosest region in file (lines %d-%d):\n", from+1, to)
+	for i := from; i < to; i++ {
+		line := srcLines[i]
+		if len(line) > maxPreviewCols {
+			line = line[:maxPreviewCols] + "…"
+		}
+		entry := fmt.Sprintf("%d: %s\n", i+1, line)
+		if b.Len()+len(entry) > maxHintBytes {
+			break
+		}
+		b.WriteString(entry)
+	}
+	return b.String()
 }

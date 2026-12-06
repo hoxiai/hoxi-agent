@@ -35,23 +35,31 @@ func (t *grepTool) Parameters() map[string]any {
 			"include":         map[string]any{"type": "string", "description": "Optional filename glob filter relative to path (e.g. *.go)"},
 			"mode":            map[string]any{"type": "string", "enum": []string{grepModeContent, grepModeFilesWithMatches, grepModeCount}, "description": "Output mode: 'content' (default matching lines), 'files_with_matches' (file paths only), or 'count' (match counts per file)"},
 			"contextLines":    map[string]any{"type": "integer", "minimum": 0, "maximum": 10, "description": "Lines of surrounding context before and after each match in 'content' mode (0-10)"},
-			"caseInsensitive": map[string]any{"type": "boolean", "description": "Perform case-insensitive matching"},
+			"caseInsensitive": map[string]any{"type": "boolean", "description": "Case-insensitive matching"},
+			"multiline":       map[string]any{"type": "boolean", "description": "Cross-line regex matching"},
+			"fixedStrings":    map[string]any{"type": "boolean", "description": "Literal string match"},
 			"offset":          map[string]any{"type": "integer", "minimum": 0, "description": "Skip this many matches (lines in 'content' mode, files in 'files_with_matches'/'count' mode) in stable path/line order; use returned nextOffset to continue"},
 		},
 		"required": []string{"pattern"},
 	}
 }
 
-func compileGrepRegex(pattern string, caseInsensitive bool) *regexp.Regexp {
+func compileGrepRegex(pattern string, caseInsensitive, multiline, fixedStrings bool) (*regexp.Regexp, bool) {
 	prefix := ""
 	if caseInsensitive {
-		prefix = "(?i)"
+		prefix += "(?i)"
+	}
+	if multiline {
+		prefix += "(?sm)"
+	}
+	if fixedStrings {
+		return regexp.MustCompile(prefix + regexp.QuoteMeta(pattern)), true
 	}
 	re, err := regexp.Compile(prefix + pattern)
 	if err != nil {
-		re = regexp.MustCompile(prefix + regexp.QuoteMeta(pattern))
+		return regexp.MustCompile(prefix + regexp.QuoteMeta(pattern)), true
 	}
-	return re
+	return re, false
 }
 
 func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMessage) (ToolOutput, error) {
@@ -62,6 +70,9 @@ func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 		Mode            string `json:"mode"`
 		ContextLines    int    `json:"contextLines"`
 		CaseInsensitive bool   `json:"caseInsensitive"`
+		Multiline       bool   `json:"multiline"`
+		FixedStrings    bool   `json:"fixedStrings"`
+		Literal         bool   `json:"literal"`
 		Offset          int    `json:"offset"`
 	}
 	if err := json.Unmarshal(input, &args); err != nil {
@@ -86,7 +97,8 @@ func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 		ctxLines = 10
 	}
 
-	re := compileGrepRegex(args.Pattern, args.CaseInsensitive)
+	fixedStrings := args.FixedStrings || args.Literal
+	re, usedLiteral := compileGrepRegex(args.Pattern, args.CaseInsensitive, args.Multiline, fixedStrings)
 	root := tc.WorktreeDir
 	if strings.TrimSpace(args.Path) != "" {
 		resolved, err := resolveWorkspacePath(tc.WorktreeDir, args.Path, false)
@@ -124,90 +136,26 @@ func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 	seen, shown := 0, 0
 	hasMore := false
 
-	scan := func(displayPath, openPath string, info os.FileInfo) error {
-		rel, err := filepath.Rel(tc.WorktreeDir, displayPath)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			rel = displayPath
-		}
-		rel = filepath.ToSlash(rel)
-
-		switch mode {
-		case grepModeFilesWithMatches:
-			matchedFile := false
-			err = scanGrepFile(ctx, openPath, info, maxGrepFileSize, func(_ int, b []byte) bool {
-				if re.FindIndex(b) != nil {
-					matchedFile = true
-					return false
-				}
-				return true
-			})
-			if err == nil && matchedFile {
-				if seen < args.Offset {
-					seen++
-				} else {
-					row := rel + "\n"
-					if shown == maxFileHits || (shown > 0 && out.Len()+len(row) > outputBudget) {
-						hasMore = true
-					} else {
-						out.WriteString(row)
-						shown++
-					}
-				}
-			}
-		case grepModeCount:
-			count := 0
-			err = scanGrepFile(ctx, openPath, info, maxGrepFileSize, func(_ int, b []byte) bool {
-				if re.FindIndex(b) != nil {
-					count++
-				}
-				return true
-			})
-			if err == nil && count > 0 {
-				if seen < args.Offset {
-					seen++
-				} else {
-					row := fmt.Sprintf("%s:%d\n", rel, count)
-					if shown == maxFileHits || (shown > 0 && out.Len()+len(row) > outputBudget) {
-						hasMore = true
-					} else {
-						out.WriteString(row)
-						shown++
-					}
-				}
-			}
-		default: // grepModeContent
-			if ctxLines == 0 {
-				err = scanGrepFile(ctx, openPath, info, maxGrepFileSize, func(lineNo int, b []byte) bool {
-					loc := re.FindIndex(b)
-					if loc == nil {
-						return true
-					}
-					if seen < args.Offset {
-						seen++
-						return true
-					}
-					row := fmt.Sprintf("%s:%d: %s\n", rel, lineNo, formatGrepMatchSnippet(b, loc[0], loc[1], maxGrepSnippetBytes))
-					if shown == maxContentHits || (shown > 0 && out.Len()+len(row) > outputBudget) {
-						hasMore = true
-						return false
-					}
-					out.WriteString(row)
-					shown++
-					return true
-				})
-			} else {
-				err = scanGrepFileWithContext(ctx, openPath, info, maxGrepFileSize, rel, re, ctxLines, args.Offset, maxContentHits, outputBudget, &seen, &shown, &hasMore, &out)
-			}
-		}
-
-		if err != nil {
+	processCandidates := func(candidates []grepCandidate) error {
+		for start := 0; start < len(candidates) && !hasMore; start += grepWorkerChunkSize {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			skipped++
-		}
-		if hasMore {
-			return fs.SkipAll
+			end := min(len(candidates), start+grepWorkerChunkSize)
+			evals := evalGrepCandidatesParallel(ctx, tc.WorktreeDir, candidates[start:end], re, mode, ctxLines, args.Multiline, maxGrepFileSize)
+			for _, ev := range evals {
+				if ev.err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					skipped++
+					continue
+				}
+				emitGrepFileEval(ev, mode, ctxLines, args.Offset, maxFileHits, maxContentHits, outputBudget, &seen, &shown, &hasMore, &out)
+				if hasMore {
+					return fs.SkipAll
+				}
+			}
 		}
 		return nil
 	}
@@ -217,11 +165,18 @@ func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			skipped++
 		} else if rootInfo.Mode().IsRegular() {
 			if args.Include == "" || matchGlob(args.Include, filepath.Base(root)) {
-				err = scan(root, realRoot, rootInfo)
+				err = processCandidates([]grepCandidate{{displayPath: root, openPath: realRoot, info: rootInfo}})
 			}
 		}
 	} else {
 		ignorer := newWorkspaceIgnorer(tc.WorktreeDir, root)
+		cleanRealRoot := filepath.Clean(realRoot)
+		cleanRoot := filepath.Clean(root)
+		var candidates []grepCandidate
+		var rgCh <-chan rgPrefilterResult
+		rgCtx, rgCancel := context.WithCancel(ctx)
+		defer rgCancel()
+
 		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -258,24 +213,86 @@ func (t *grepTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 					return nil
 				}
 			}
-			realFile, rErr := filepath.EvalSymlinks(p)
-			if rErr != nil {
-				skipped++
-				return nil
+			isSym := d.Type()&fs.ModeSymlink != 0
+			var openPath string
+			var info os.FileInfo
+			if isSym {
+				realFile, rErr := filepath.EvalSymlinks(p)
+				if rErr != nil {
+					skipped++
+					return nil
+				}
+				if !isLexicalPathWithin(realRoot, realFile) || hasSkippedSearchSegment(realRoot, realFile) {
+					return nil
+				}
+				if isSensitiveAgentPathLexical(realFile) {
+					return nil
+				}
+				realSt, sErr := os.Stat(realFile)
+				if sErr != nil || realSt.Size() > maxGrepFileSize {
+					skipped++
+					return nil
+				}
+				if !realSt.Mode().IsRegular() {
+					return nil
+				}
+				openPath = filepath.Clean(realFile)
+				info = realSt
+			} else {
+				if !d.Type().IsRegular() {
+					return nil
+				}
+				st, sErr := d.Info()
+				if sErr != nil || st.Size() > maxGrepFileSize {
+					skipped++
+					return nil
+				}
+				if cleanRealRoot != cleanRoot {
+					if relP, rErr := filepath.Rel(cleanRoot, p); rErr == nil {
+						openPath = filepath.Clean(filepath.Join(cleanRealRoot, relP))
+					} else {
+						openPath = filepath.Clean(p)
+					}
+				} else {
+					openPath = filepath.Clean(p)
+				}
+				if isSensitiveAgentPathLexical(openPath) {
+					return nil
+				}
+				info = st
 			}
-			if !isLexicalPathWithin(realRoot, realFile) || hasSkippedSearchSegment(realRoot, realFile) {
-				return nil
-			}
-			if isSensitiveAgentPathLexical(realFile) {
-				return nil
-			}
-			if realSt, sErr := os.Stat(realFile); sErr != nil || realSt.Size() > maxGrepFileSize {
-				skipped++
-			} else if realSt.Mode().IsRegular() {
-				return scan(p, realFile, realSt)
+			candidates = append(candidates, grepCandidate{
+				displayPath: p,
+				openPath:    openPath,
+				info:        info,
+				isSymlink:   isSym,
+			})
+			if len(candidates) == rgPrefilterThreshold+1 && rgCh == nil {
+				rgCh = startRGPrefilter(rgCtx, cleanRealRoot, args.Pattern, args.CaseInsensitive, args.Multiline, usedLiteral, maxGrepFileSize)
 			}
 			return nil
 		})
+		if err == nil {
+			if rgCh != nil {
+				select {
+				case rgRes := <-rgCh:
+					if rgRes.ok {
+						filtered := make([]grepCandidate, 0, len(rgRes.matched)+4)
+						for _, c := range candidates {
+							if c.isSymlink || rgRes.matched[c.openPath] {
+								filtered = append(filtered, c)
+							}
+						}
+						candidates = filtered
+					}
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
+			}
+			if err == nil {
+				err = processCandidates(candidates)
+			}
+		}
 	}
 
 	if err != nil && err != fs.SkipAll {
@@ -327,109 +344,4 @@ func readValidatedGrepBytes(path string, expected fs.FileInfo, maxBytes int64) (
 		return nil, nil
 	}
 	return data, nil
-}
-
-func scanGrepFile(ctx context.Context, path string, expected fs.FileInfo, maxBytes int64, visit func(int, []byte) bool) error {
-	data, err := readValidatedGrepBytes(path, expected, maxBytes)
-	if err != nil || len(data) == 0 {
-		return err
-	}
-	for lineNo := 1; len(data) > 0; lineNo++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		line, rest, _ := bytes.Cut(data, []byte{'\n'})
-		if !visit(lineNo, bytes.TrimSuffix(line, []byte{'\r'})) {
-			break
-		}
-		data = rest
-	}
-	return nil
-}
-
-func scanGrepFileWithContext(
-	ctx context.Context,
-	openPath string,
-	expected fs.FileInfo,
-	maxBytes int64,
-	rel string,
-	re *regexp.Regexp,
-	ctxLines, offset, maxHits, outputBudget int,
-	seen, shown *int,
-	hasMore *bool,
-	out *strings.Builder,
-) error {
-	data, err := readValidatedGrepBytes(openPath, expected, maxBytes)
-	if err != nil || len(data) == 0 {
-		return err
-	}
-	rawLines := bytes.Split(data, []byte{'\n'})
-	// Drop synthetic empty trailing element caused by final newline.
-	if len(rawLines) > 0 && len(rawLines[len(rawLines)-1]) == 0 {
-		rawLines = rawLines[:len(rawLines)-1]
-	}
-	for i := range rawLines {
-		rawLines[i] = bytes.TrimSuffix(rawLines[i], []byte{'\r'})
-	}
-
-	type lineMatch struct {
-		idx int
-		loc []int
-	}
-	var matches []lineMatch
-	for i, line := range rawLines {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if loc := re.FindIndex(line); loc != nil {
-			matches = append(matches, lineMatch{idx: i, loc: loc})
-		}
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-
-	// Emit matches + surrounding context windows in order, deduplicating overlapping lines.
-	lastEmittedLine := -1
-
-	for mPos, m := range matches {
-		if *seen < offset {
-			*seen++
-			continue
-		}
-		winStart := max(0, m.idx-ctxLines)
-		winEnd := min(len(rawLines)-1, m.idx+ctxLines)
-		// On a resumed page, the previous match belongs to the preceding page.
-		if mPos > 0 {
-			winStart = max(winStart, matches[mPos-1].idx+1)
-		}
-		if mPos+1 < len(matches) {
-			winEnd = min(winEnd, matches[mPos+1].idx-1)
-		}
-
-		var chunk strings.Builder
-		if lastEmittedLine >= 0 && winStart > lastEmittedLine+1 {
-			chunk.WriteString("--\n")
-		}
-		from := winStart
-		if lastEmittedLine >= from {
-			from = lastEmittedLine + 1
-		}
-		for ln := from; ln <= winEnd; ln++ {
-			if ln == m.idx {
-				fmt.Fprintf(&chunk, "%s:%d: %s\n", rel, ln+1, formatGrepMatchSnippet(rawLines[ln], m.loc[0], m.loc[1], maxGrepSnippetBytes))
-			} else {
-				fmt.Fprintf(&chunk, "%s-%d- %s\n", rel, ln+1, formatGrepMatchSnippet(rawLines[ln], 0, 0, maxGrepSnippetBytes))
-			}
-		}
-		row := chunk.String()
-		if *shown == maxHits || (*shown > 0 && out.Len()+len(row) > outputBudget) {
-			*hasMore = true
-			return nil
-		}
-		out.WriteString(row)
-		lastEmittedLine = winEnd
-		*shown++
-	}
-	return nil
 }
