@@ -117,6 +117,7 @@ func (e *Engine) executeToolCalls(
 	partIDs := make([]string, len(calls))
 	tc := ToolContext{
 		relaxedScreenshotBudget: req.relaxedScreenshotBudget,
+		disablePlanConsent:      req.disablePlanConsent,
 		commandLogs:             req.commandLogs,
 		SessionID:               req.SessionID,
 		WorktreeDir:             req.WorktreeDir,

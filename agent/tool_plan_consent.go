@@ -132,7 +132,7 @@ func (t *planConsentTool) Execute(ctx context.Context, tc ToolContext, input jso
 	if len(steps) == 0 {
 		return ToolOutput{Title: "plan_consent", IsError: true}, fmt.Errorf("at least one step is required")
 	}
-	if tc.AskQuestion == nil {
+	if tc.disablePlanConsent || tc.AskQuestion == nil {
 		return ToolOutput{Title: "plan_consent", IsError: true}, fmt.Errorf("interactive consent handler is not available in this session")
 	}
 

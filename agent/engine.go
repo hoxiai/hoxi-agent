@@ -63,6 +63,7 @@ type TurnRequest struct {
 	SymbolInspect           SymbolInspectHook
 	ImpactInspect           ImpactInspectHook
 	AskQuestion             QuestionAsker
+	disablePlanConsent      bool
 	MCPConfig               MCPConfigSource
 	projectConfig           map[string]any
 	effectiveConfig         map[string]any
@@ -172,7 +173,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	execReq.Mode = effectiveMode
 	externalCollab := isExternalCollabSession(callerSystem)
 	if externalCollab {
-		execReq.AskQuestion = nil
+		execReq.disablePlanConsent = true
+		if !isPMCollabSession(callerSystem) {
+			execReq.AskQuestion = nil
+		}
 	}
 	if execReq.FileRevisions == nil {
 		execReq.FileRevisions = NewFileRevisionTracker()

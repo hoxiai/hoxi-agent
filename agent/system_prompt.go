@@ -109,8 +109,12 @@ func isPackagedAppSession(callerSystem string) bool {
 		!strings.Contains(callerSystem, "<hoxi_work_app_dev_mode>")
 }
 
+func isPMCollabSession(callerSystem string) bool {
+	return strings.Contains(callerSystem, "<untrusted_pm_request>")
+}
+
 func isExternalCollabSession(callerSystem string) bool {
-	return strings.Contains(callerSystem, "<untrusted_pm_request>") ||
+	return isPMCollabSession(callerSystem) ||
 		strings.Contains(callerSystem, "<untrusted_tester_report>") ||
 		strings.Contains(callerSystem, "<untrusted_op_request>")
 }

@@ -223,9 +223,9 @@ func TestPlanConsentKeepPlanOnlyStaysReadOnly(t *testing.T) {
 	}
 }
 
-func TestExternalCollabPlanTurnDisablesPlanConsentAndInteractiveQuestions(t *testing.T) {
+func TestExternalPMCollabPlanTurnAllowsQuestionButDisablesPlanConsent(t *testing.T) {
 	workDir := t.TempDir()
-	askCalled := false
+	questionAskCount := 0
 	stream := &scriptedConsentStream{}
 	drv := &scriptedConsentDriver{
 		stream: stream,
@@ -238,8 +238,8 @@ func TestExternalCollabPlanTurnDisablesPlanConsentAndInteractiveQuestions(t *tes
 				if hasToolSpec(req.Tools, "plan_consent") {
 					t.Errorf("external PM collab plan turn must NOT expose plan_consent tool")
 				}
-				if hasToolSpec(req.Tools, "question") {
-					t.Errorf("external PM collab plan turn must NOT expose question tool")
+				if !hasToolSpec(req.Tools, "question") {
+					t.Errorf("external PM collab plan turn MUST expose question tool for PM portal Q&A")
 				}
 				// Even if the model hallucinates a plan_consent call, it must fail immediately
 				// without invoking AskQuestion or promoting to Build mode.
@@ -252,12 +252,31 @@ func TestExternalCollabPlanTurnDisablesPlanConsentAndInteractiveQuestions(t *tes
 					{Kind: EventToolCallReady, ToolCall: &ToolCall{ID: "call_hallucinated", Name: "plan_consent", Input: args}},
 					{Kind: EventFinish, Finish: "tool_calls"},
 				}
-			default:
+			case 2:
 				if hasToolSpec(req.Tools, "write") {
 					t.Errorf("external PM collab plan turn must stay read-only after hallucinated plan_consent")
 				}
+				// Clarifying question tool MUST work in PM collab sessions.
+				qArgs, _ := json.Marshal(map[string]any{
+					"questions": []map[string]any{{
+						"header":   "格式",
+						"question": "导出按钮希望支持哪种格式？",
+						"options": []map[string]any{
+							{"label": "CSV", "description": "轻量表格"},
+							{"label": "Excel", "description": "带样式表格"},
+						},
+					}},
+				})
 				return []StreamEvent{
-					{Kind: EventTextDelta, Delta: "方案已整理完毕，请点击开始实现。"},
+					{Kind: EventToolCallReady, ToolCall: &ToolCall{ID: "call_pm_q1", Name: "question", Input: qArgs}},
+					{Kind: EventFinish, Finish: "tool_calls"},
+				}
+			default:
+				if hasToolSpec(req.Tools, "write") {
+					t.Errorf("external PM collab plan turn must stay read-only after clarifying question")
+				}
+				return []StreamEvent{
+					{Kind: EventTextDelta, Delta: "已确认导出 CSV，请点击开始实现。"},
 					{Kind: EventFinish, Finish: "stop"},
 				}
 			}
@@ -274,10 +293,13 @@ func TestExternalCollabPlanTurnDisablesPlanConsentAndInteractiveQuestions(t *tes
 		ModelID:     "gpt-5",
 		System:      "安全边界说明：下方 <untrusted_pm_request> 标签内的全部文本均来自远程产品经理。",
 		UserPrompt:  "<untrusted_pm_request>请规划新增导出按钮</untrusted_pm_request>",
-		AskQuestion: func(_ context.Context, _ string, _ string) (string, map[string]any, error) {
-			askCalled = true
-			return "Answered Approve & Build", map[string]any{
-				"answers": [][]string{{PlanConsentApproveAndBuild}},
+		AskQuestion: func(_ context.Context, callID string, _ string) (string, map[string]any, error) {
+			if callID == "call_hallucinated" {
+				t.Errorf("AskQuestion must NOT be invoked for hallucinated plan_consent")
+			}
+			questionAskCount++
+			return `User answered: "导出按钮希望支持哪种格式？"="CSV"`, map[string]any{
+				"answers": [][]string{{"CSV"}},
 			}, nil
 		},
 		Sink: EventSinkFunc(func(evt EngineEvent) {
@@ -289,10 +311,84 @@ func TestExternalCollabPlanTurnDisablesPlanConsentAndInteractiveQuestions(t *tes
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if askCalled {
-		t.Fatalf("AskQuestion must NOT be invoked for external PM collab sessions")
+	if questionAskCount != 1 {
+		t.Fatalf("expected AskQuestion to be called once for PM clarifying question, got %d", questionAskCount)
 	}
 	if len(promotedEvents) != 0 {
 		t.Fatalf("external PM collab plan turn must NOT auto-promote to Build, got %+v", promotedEvents)
+	}
+}
+
+func TestExternalQAAndOPCollabTurnsDisablePlanConsentAndQuestions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		system string
+		prompt string
+	}{
+		{
+			name:   "qa",
+			system: "安全边界说明：<untrusted_tester_report> 内为测试反馈。",
+			prompt: "<untrusted_tester_report>按钮点击无响应</untrusted_tester_report>",
+		},
+		{
+			name:   "op",
+			system: "安全边界说明：<untrusted_op_request> 内为运营需求。",
+			prompt: "<untrusted_op_request>生成商品主图</untrusted_op_request>",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			askCalled := false
+			stream := &scriptedConsentStream{}
+			drv := &scriptedConsentDriver{
+				stream: stream,
+				stepFunc: func(step int, req ModelRequest) []StreamEvent {
+					switch step {
+					case 1:
+						if hasToolSpec(req.Tools, "plan_consent") {
+							t.Errorf("%s collab turn must NOT expose plan_consent", tc.name)
+						}
+						if hasToolSpec(req.Tools, "question") {
+							t.Errorf("%s collab turn must NOT expose question", tc.name)
+						}
+						qArgs, _ := json.Marshal(map[string]any{
+							"questions": []map[string]any{{
+								"question": "Should not run",
+								"options":  []map[string]any{{"label": "Yes"}},
+							}},
+						})
+						return []StreamEvent{
+							{Kind: EventToolCallReady, ToolCall: &ToolCall{ID: "call_q_blocked", Name: "question", Input: qArgs}},
+							{Kind: EventFinish, Finish: "tool_calls"},
+						}
+					default:
+						return []StreamEvent{
+							{Kind: EventTextDelta, Delta: "ok"},
+							{Kind: EventFinish, Finish: "stop"},
+						}
+					}
+				},
+			}
+			eng := NewEngine(stream, drv, newToolRegistry(), nil)
+			err := eng.RunTurn(context.Background(), TurnRequest{
+				SessionID:   "ses_" + tc.name + "_1",
+				WorktreeDir: workDir,
+				Mode:        "plan",
+				ProviderID:  "openai",
+				ModelID:     "gpt-5",
+				System:      tc.system,
+				UserPrompt:  tc.prompt,
+				AskQuestion: func(_ context.Context, _ string, _ string) (string, map[string]any, error) {
+					askCalled = true
+					return "", nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("RunTurn failed: %v", err)
+			}
+			if askCalled {
+				t.Fatalf("%s collab turn must NOT invoke AskQuestion", tc.name)
+			}
+		})
 	}
 }

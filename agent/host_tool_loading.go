@@ -69,15 +69,16 @@ func requestedHostTool(input json.RawMessage) string {
 }
 
 type hostToolCatalog struct {
-	onDemand                 bool
-	omitMCP                  bool
-	omitCodeIndex            bool
-	omitInteractiveQuestions bool
-	omitTask                 bool
-	omitDirectExecution      bool
-	omitGoal, omitSkill      bool
-	exposeMultiEdit          bool
-	omitApplyPatch           bool
+	onDemand            bool
+	omitMCP             bool
+	omitCodeIndex       bool
+	omitPlanConsent     bool
+	omitQuestions       bool
+	omitTask            bool
+	omitDirectExecution bool
+	omitGoal, omitSkill bool
+	exposeMultiEdit     bool
+	omitApplyPatch      bool
 }
 
 func newHostToolCatalog(cfg map[string]any) hostToolCatalog {
@@ -105,7 +106,10 @@ func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolS
 		if c.omitCodeIndex && spec.Name == "hoxi_code_index" {
 			continue
 		}
-		if c.omitInteractiveQuestions && (spec.Name == "plan_consent" || spec.Name == "question") {
+		if c.omitPlanConsent && spec.Name == "plan_consent" {
+			continue
+		}
+		if c.omitQuestions && spec.Name == "question" {
 			continue
 		}
 		if c.omitTask && spec.Name == "task" {
@@ -197,7 +201,8 @@ func toolSpecsContain(specs []ToolSpec, name string) bool {
 
 func (c *hostToolCatalog) configureAppScope(callerSystem string) {
 	c.omitCodeIndex = isPackagedAppSession(callerSystem)
-	c.omitInteractiveQuestions = isExternalCollabSession(callerSystem)
+	c.omitPlanConsent = isExternalCollabSession(callerSystem)
+	c.omitQuestions = isExternalCollabSession(callerSystem) && !isPMCollabSession(callerSystem)
 }
 
 func (c *hostToolCatalog) configureTaskPolicy(primaryMode string, agentMap map[string]llm.AgentSpec, cfgDoc map[string]any) {
