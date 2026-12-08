@@ -288,6 +288,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	proactiveCompactionFailures := 0
 	truncationRecoveries := 0
 	chantingRecoveries := 0
+	prematureStopRecoveries := 0
 	emptyReplyRetried := false
 	foldUnsignedToolSteps := false
 	effectiveEffort := req.Effort
@@ -703,6 +704,12 @@ stepLoop:
 				return nil
 			}
 			if e.applyQueuedClosingSteer(steerState) {
+				continue
+			}
+			if reason := classifyPrematureToolFreeStop(streamed, target, effectiveMode, toolSpecs, tokenTracker, step, maxSteps, prematureStopRecoveries); reason != "" {
+				prematureStopRecoveries++
+				e.recordPrematureStopDiagnostic(req.SessionID, target, step, reason, streamed)
+				msgs = appendPrematureStopRecoveryNotice(msgs, reason)
 				continue
 			}
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
