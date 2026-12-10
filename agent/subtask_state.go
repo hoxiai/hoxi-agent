@@ -117,15 +117,24 @@ func cloneMessagesForSubtask(msgs []Message) []Message {
 	return out
 }
 
+type subtaskSaveResult struct {
+	InMemory  bool
+	Persisted bool
+}
+
 func saveSessionSubtask(sessionID string, st savedSubtaskState) bool {
+	return saveSessionSubtaskWithResult(sessionID, st).InMemory
+}
+
+func saveSessionSubtaskWithResult(sessionID string, st savedSubtaskState) subtaskSaveResult {
 	sid := strings.TrimSpace(sessionID)
 	id := strings.TrimSpace(st.ID)
 	if sid == "" || id == "" || len(st.Messages) == 0 || len(st.Messages) > maxSavedSubtaskMessageCount {
-		return false
+		return subtaskSaveResult{}
 	}
 	last := st.Messages[len(st.Messages)-1]
 	if last.Role != RoleAssistant || messageHasToolUse(last) {
-		return false
+		return subtaskSaveResult{}
 	}
 	st.ID = id
 	if dir := strings.TrimSpace(st.WorktreeDir); dir != "" {
@@ -162,8 +171,8 @@ func saveSessionSubtask(sessionID string, st savedSubtaskState) bool {
 	seq := bumpSubtaskSeqLocked(sid)
 	subtaskStateMu.Unlock()
 
-	persistSubtaskBucket(sid, snap, seq)
-	return true
+	persisted := persistSubtaskBucket(sid, snap, id, seq)
+	return subtaskSaveResult{InMemory: true, Persisted: persisted}
 }
 
 // clearLatestSessionExecutor drops the sticky executor pointer when the most
@@ -188,7 +197,7 @@ func clearLatestSessionExecutor(sessionID string) {
 	seq := bumpSubtaskSeqLocked(sid)
 	subtaskStateMu.Unlock()
 
-	persistSubtaskBucket(sid, snap, seq)
+	persistSubtaskBucket(sid, snap, "", seq)
 }
 
 func loadLatestSessionExecutor(sessionID, providerID, modelID, worktreeDir string) (savedSubtaskState, bool) {

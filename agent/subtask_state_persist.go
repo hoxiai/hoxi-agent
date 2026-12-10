@@ -125,25 +125,69 @@ func snapshotSubtaskBucketLocked(bucket *sessionSubtaskBucket) persistedSubtaskB
 	return snap
 }
 
-func marshalBoundedSubtaskBucket(snap persistedSubtaskBucket) ([]byte, bool) {
-	for len(snap.Items) > 0 {
-		raw, err := json.Marshal(snap)
-		if err != nil {
-			return nil, false
+func marshalBoundedSubtaskBucket(snap persistedSubtaskBucket, requiredID string) ([]byte, bool, bool) {
+	req := strings.TrimSpace(requiredID)
+	fitOldestFirst := func(s persistedSubtaskBucket) ([]byte, bool) {
+		for len(s.Items) > 0 {
+			raw, err := json.Marshal(s)
+			if err != nil {
+				return nil, false
+			}
+			if len(raw) <= maxPersistedSubtaskFileBytes {
+				return raw, true
+			}
+			if len(s.Items) == 1 {
+				return nil, false
+			}
+			// Drop the oldest non-required item first so requiredID survives when possible.
+			dropIdx := 0
+			if req != "" && s.Items[0].ID == req {
+				dropIdx = 1
+			}
+			dropped := s.Items[dropIdx].ID
+			next := make([]persistedSubtaskEntry, 0, len(s.Items)-1)
+			next = append(next, s.Items[:dropIdx]...)
+			next = append(next, s.Items[dropIdx+1:]...)
+			s.Items = next
+			if s.LatestExecutorID == dropped {
+				s.LatestExecutorID = ""
+			}
 		}
-		if len(raw) <= maxPersistedSubtaskFileBytes {
-			return raw, true
-		}
-		if len(snap.Items) == 1 {
-			return nil, false
-		}
-		dropped := snap.Items[0].ID
-		snap.Items = snap.Items[1:]
-		if snap.LatestExecutorID == dropped {
-			snap.LatestExecutorID = ""
-		}
+		return nil, false
 	}
-	return nil, false
+
+	if raw, ok := fitOldestFirst(snap); ok {
+		return raw, true, true
+	}
+	if req == "" {
+		return nil, false, false
+	}
+	// The updated item itself exceeded maxPersistedSubtaskFileBytes. Strip it
+	// from the disk snapshot (and clear LatestExecutorID if it pointed there)
+	// so any older version on disk is invalidated rather than silently resumed
+	// after a restart.
+	pruned := persistedSubtaskBucket{
+		Version:          snap.Version,
+		LatestExecutorID: snap.LatestExecutorID,
+		Items:            make([]persistedSubtaskEntry, 0, len(snap.Items)),
+	}
+	for _, item := range snap.Items {
+		if item.ID == req {
+			if pruned.LatestExecutorID == req {
+				pruned.LatestExecutorID = ""
+			}
+			continue
+		}
+		pruned.Items = append(pruned.Items, item)
+	}
+	if len(pruned.Items) == 0 {
+		return nil, false, false
+	}
+	raw, ok := fitOldestFirst(pruned)
+	if !ok {
+		return nil, false, false
+	}
+	return raw, false, true
 }
 
 func isCurrentSubtaskSeq(sid string, expectedSeq uint64) bool {
@@ -153,32 +197,41 @@ func isCurrentSubtaskSeq(sid string, expectedSeq uint64) bool {
 	return cur == expectedSeq
 }
 
-func persistSubtaskBucket(sessionID string, snap persistedSubtaskBucket, expectedSeq uint64) {
+func persistSubtaskBucket(sessionID string, snap persistedSubtaskBucket, requiredID string, expectedSeq uint64) bool {
 	path, ok := safeSubtaskSessionFile(sessionID)
 	if !ok {
-		return
+		return false
 	}
 	if len(snap.Items) == 0 {
 		removePersistedSubtaskBucket(sessionID, expectedSeq)
-		return
+		return true
 	}
-	raw, ok := marshalBoundedSubtaskBucket(snap)
-	if !ok {
-		return
+	raw, includesRequired, hasAny := marshalBoundedSubtaskBucket(snap, requiredID)
+	if !hasAny {
+		// Cannot fit any valid snapshot on disk; remove any stale prior file so
+		// restarts never auto-resume an older turn.
+		removePersistedSubtaskBucket(sessionID, expectedSeq)
+		return false
 	}
 
 	subtaskPersistMu.Lock()
 	defer subtaskPersistMu.Unlock()
 	if !isCurrentSubtaskSeq(sessionID, expectedSeq) {
-		return
+		return false
+	}
+	invalidateStaleOnErr := func() bool {
+		if isCurrentSubtaskSeq(sessionID, expectedSeq) {
+			_ = os.Remove(path)
+		}
+		return false
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
+		return invalidateStaleOnErr()
 	}
 	tmp, err := os.CreateTemp(dir, ".subtask-*.tmp")
 	if err != nil {
-		return
+		return invalidateStaleOnErr()
 	}
 	tmpPath := tmp.Name()
 	cleanupTmp := true
@@ -189,23 +242,24 @@ func persistSubtaskBucket(sessionID string, snap persistedSubtaskBucket, expecte
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return
+		return invalidateStaleOnErr()
 	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		return
+		return invalidateStaleOnErr()
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return
+		return invalidateStaleOnErr()
 	}
 	if err := tmp.Close(); err != nil {
-		return
+		return invalidateStaleOnErr()
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		return
+		return invalidateStaleOnErr()
 	}
 	cleanupTmp = false
+	return includesRequired
 }
 
 func removePersistedSubtaskBucket(sessionID string, expectedSeq uint64) {

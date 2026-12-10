@@ -598,6 +598,114 @@ func TestSubtaskStateDiskPersistenceRejectsUnsafeIDAndRecoversCorruptFile(t *tes
 	}
 }
 
+func TestSubtaskStateOversizedUpdateInvalidatesStaleDiskAutoResume(t *testing.T) {
+	hoxiHome := t.TempDir()
+	t.Setenv("HOXI_HOME", hoxiHome)
+
+	ws := t.TempDir()
+
+	// Case 1: Single executor grows past 2 MiB; disk file must be removed so restart
+	// never auto-resumes the stale Turn 1 transcript, while result distinguishes
+	// InMemory=true vs Persisted=false.
+	sidSingle := "ses_oversized_single"
+	t.Cleanup(func() { DeleteSessionSubtasks(sidSingle) })
+	res1 := saveSessionSubtaskWithResult(sidSingle, savedSubtaskState{
+		ID:           "sub_exec_big",
+		SubagentType: "executor",
+		ProviderID:   "openai",
+		ModelID:      "gpt-5-mini",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "turn 1"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "done turn 1"}}},
+		},
+	})
+	if !res1.InMemory || !res1.Persisted {
+		t.Fatalf("initial small save = %+v, want InMemory=true Persisted=true", res1)
+	}
+
+	oversizedText := strings.Repeat("x", maxPersistedSubtaskFileBytes+64*1024)
+	res2 := saveSessionSubtaskWithResult(sidSingle, savedSubtaskState{
+		ID:           "sub_exec_big",
+		SubagentType: "executor",
+		ProviderID:   "openai",
+		ModelID:      "gpt-5-mini",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "turn 2"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: oversizedText}}},
+		},
+	})
+	if !res2.InMemory || res2.Persisted {
+		t.Fatalf("oversized save = %+v, want InMemory=true Persisted=false", res2)
+	}
+	// Still resumable in memory during the current process.
+	if st, ok := loadLatestSessionExecutor(sidSingle, "openai", "gpt-5-mini", ws); !ok || len(st.Messages) != 2 || len(st.Messages[1].Content[0].Text) <= maxPersistedSubtaskFileBytes {
+		t.Fatalf("expected live in-memory executor to hold updated oversized state, got ok=%v", ok)
+	}
+	// After restart (cache cleared), stale Turn 1 MUST NOT be resumed from disk.
+	clearInMemorySubtaskCacheForTest(sidSingle)
+	if st, ok := loadLatestSessionExecutor(sidSingle, "openai", "gpt-5-mini", ws); ok {
+		t.Fatalf("restart must not auto-resume stale Turn 1 executor, got %+v", st.ID)
+	}
+	if st, ok := loadSessionSubtask(sidSingle, "sub_exec_big", ws); ok {
+		t.Fatalf("restart must not load stale Turn 1 snapshot for oversized executor, got %+v", st.ID)
+	}
+
+	// Case 2: Sibling small general subtask + executor that grows past 2 MiB;
+	// stale executor must be evicted and LatestExecutorID cleared on disk while
+	// keeping the sibling small subtask intact.
+	sidMixed := "ses_oversized_mixed"
+	t.Cleanup(func() { DeleteSessionSubtasks(sidMixed) })
+	if r := saveSessionSubtaskWithResult(sidMixed, savedSubtaskState{
+		ID:           "sub_small_gen",
+		SubagentType: "general",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "research"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "findings"}}},
+		},
+	}); !r.InMemory || !r.Persisted {
+		t.Fatalf("small sibling save = %+v", r)
+	}
+	if r := saveSessionSubtaskWithResult(sidMixed, savedSubtaskState{
+		ID:           "sub_exec_mix",
+		SubagentType: "executor",
+		ProviderID:   "openai",
+		ModelID:      "gpt-5-mini",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "exec turn 1"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "exec done 1"}}},
+		},
+	}); !r.InMemory || !r.Persisted {
+		t.Fatalf("small executor save = %+v", r)
+	}
+	if r := saveSessionSubtaskWithResult(sidMixed, savedSubtaskState{
+		ID:           "sub_exec_mix",
+		SubagentType: "executor",
+		ProviderID:   "openai",
+		ModelID:      "gpt-5-mini",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "exec turn 2"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: oversizedText}}},
+		},
+	}); !r.InMemory || r.Persisted {
+		t.Fatalf("oversized mixed executor save = %+v, want InMemory=true Persisted=false", r)
+	}
+	clearInMemorySubtaskCacheForTest(sidMixed)
+	if _, ok := loadLatestSessionExecutor(sidMixed, "openai", "gpt-5-mini", ws); ok {
+		t.Fatal("mixed session restart must not auto-resume stale executor")
+	}
+	if _, ok := loadSessionSubtask(sidMixed, "sub_exec_mix", ws); ok {
+		t.Fatal("mixed session restart must not reload stale executor snapshot")
+	}
+	if _, ok := loadSessionSubtask(sidMixed, "sub_small_gen", ws); !ok {
+		t.Fatal("mixed session restart should preserve unaffected small sibling subtask")
+	}
+}
+
 func clearInMemorySubtaskCacheForTest(sid string) {
 	subtaskStateMu.Lock()
 	delete(subtaskStateSessions, sid)
