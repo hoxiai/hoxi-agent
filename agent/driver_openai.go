@@ -364,6 +364,9 @@ func (d *openaiDriver) buildChatCompletionsRequest(req ModelRequest) (llm.Stream
 			})
 		}
 		payload["tools"] = tools
+		if req.DisableTools {
+			payload["tool_choice"] = "none"
+		}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

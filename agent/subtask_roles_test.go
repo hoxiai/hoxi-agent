@@ -21,6 +21,7 @@ type recordedLLMCall struct {
 	Model      string
 	System     string
 	ToolNames  []string
+	ToolChoice any
 	UserPrompt string
 	Effort     string
 	Deadline   time.Time
@@ -56,12 +57,14 @@ func (c *inspectableStreamClient) OpenStream(_ context.Context, req llm.StreamHT
 				Name string `json:"name"`
 			} `json:"function"`
 		} `json:"tools"`
+		ToolChoice any `json:"tool_choice"`
 	}
 	_ = json.Unmarshal(req.Body, &body)
 
 	rec := recordedLLMCall{
-		URL:   req.Target.BaseURL,
-		Model: body.Model,
+		URL:        req.Target.BaseURL,
+		Model:      body.Model,
+		ToolChoice: body.ToolChoice,
 	}
 	for _, m := range body.Messages {
 		s, _ := m.Content.(string)

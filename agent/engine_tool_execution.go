@@ -84,6 +84,7 @@ func (e *Engine) executeToolCalls(
 	visibleMsgs []Message,
 	step int,
 	calls []ToolCall,
+	stepBudgetNotice string,
 	loopGuard *stepLoopGuard,
 	nextPartID func(string) string,
 	emit func(EngineEvent),
@@ -180,18 +181,24 @@ func (e *Engine) executeToolCalls(
 		})
 	}
 
+	trailingNoticeFor := func(idx int) string {
+		if idx == len(calls)-1 {
+			return stepBudgetNotice
+		}
+		return ""
+	}
 	// Partition consecutive parallel-safe calls for concurrent fan-out; run mutating tools/subagents serially.
 	i := 0
 	for i < len(calls) {
 		if ctx.Err() != nil {
 			for k := i; k < len(calls); k++ {
-				results[k] = ToolOutput{Title: calls[k].Name, Output: ctx.Err().Error(), IsError: true}
+				results[k] = ToolOutput{Title: calls[k].Name, Output: appendToolOutputNotice(ctx.Err().Error(), trailingNoticeFor(k)), IsError: true}
 			}
 			break
 		}
 		if hasPendingSteer(watchSrc) {
 			for k := i; k < len(calls); k++ {
-				results[k] = emitSteerSkippedTool(step, calls[k], partIDs[k], emit)
+				results[k] = emitSteerSkippedToolWithNotice(step, calls[k], partIDs[k], trailingNoticeFor(k), emit)
 			}
 			break
 		}
@@ -205,7 +212,7 @@ func (e *Engine) executeToolCalls(
 				wg.Add(1)
 				go func(idx int) {
 					defer wg.Done()
-					results[idx] = e.runSingleTool(ctx, tc, step, calls[idx], partIDs[idx], loopGuard, req.PermissionHook, emit)
+					results[idx] = e.runSingleTool(ctx, tc, step, calls[idx], partIDs[idx], trailingNoticeFor(idx), loopGuard, req.PermissionHook, emit)
 				}(k)
 			}
 			wg.Wait()
@@ -213,7 +220,7 @@ func (e *Engine) executeToolCalls(
 			i = j
 			continue
 		}
-		results[i] = e.runSingleTool(ctx, tc, step, calls[i], partIDs[i], loopGuard, req.PermissionHook, emit)
+		results[i] = e.runSingleTool(ctx, tc, step, calls[i], partIDs[i], trailingNoticeFor(i), loopGuard, req.PermissionHook, emit)
 		loopGuard.ObserveStepCalls(calls[i:i+1], results[i:i+1], e.isReadOnlyCall)
 		i++
 	}
@@ -231,6 +238,7 @@ func (e *Engine) runSingleTool(
 	step int,
 	call ToolCall,
 	partID string,
+	trailingNotice string,
 	loopGuard *stepLoopGuard,
 	permHook PermissionHook,
 	emit func(EngineEvent),
@@ -277,7 +285,12 @@ func (e *Engine) runSingleTool(
 		Input:    inputMap,
 		Metadata: baseMeta,
 	})
-	if blocked, blockMsg := loopGuard.CheckBeforeExecute(call); blocked {
+	blocked, warnNotice, blockMsg := loopGuard.CheckBeforeExecuteWithNotice(call)
+	if blocked {
+		blockMeta := baseMeta
+		if trailingNotice != "" {
+			blockMeta = cloneToolMetaWithNotice(baseMeta, trailingNotice)
+		}
 		emit(EngineEvent{
 			Kind:      EngineToolError,
 			Step:      step,
@@ -287,9 +300,9 @@ func (e *Engine) runSingleTool(
 			Title:     call.Name,
 			Input:     inputMap,
 			ErrorText: blockMsg,
-			Metadata:  baseMeta,
+			Metadata:  blockMeta,
 		})
-		return ToolOutput{Title: call.Name, Output: blockMsg, IsError: true}
+		return ToolOutput{Title: call.Name, Output: appendToolOutputNotice(blockMsg, trailingNotice), IsError: true, Metadata: blockMeta}
 	}
 	toolCtx := ctx
 	var (
@@ -309,7 +322,7 @@ func (e *Engine) runSingleTool(
 		cancelTool()
 	}
 	if err != nil && ctx.Err() == nil && steerFired != nil && (steerFired() || hasPendingSteer(tc.Steer)) {
-		return emitSteerCancelledTool(step, call, partID, emit)
+		return emitSteerCancelledToolWithNotice(step, call, partID, trailingNotice, emit)
 	}
 	if isEphemeralScreenshotTool(call.Name) {
 		trigger := maxLiveToolScreenshots
@@ -336,9 +349,15 @@ func (e *Engine) runSingleTool(
 		}
 	}
 	if err != nil || out.IsError {
+		out.IsError = true
 		errText := out.Output
 		if errText == "" && err != nil {
 			errText = err.Error()
+			out.Output = errText
+		}
+		if trailingNotice != "" {
+			mergedMeta = cloneToolMetaWithNotice(mergedMeta, trailingNotice)
+			out.Output = appendToolOutputNotice(out.Output, trailingNotice)
 		}
 		emit(EngineEvent{
 			Kind:      EngineToolError,
@@ -354,6 +373,10 @@ func (e *Engine) runSingleTool(
 		})
 		return out
 	}
+	modelNotice := appendToolOutputNotice(warnNotice, trailingNotice)
+	if modelNotice != "" {
+		mergedMeta = cloneToolMetaWithNotice(mergedMeta, modelNotice)
+	}
 	emit(EngineEvent{
 		Kind:     EngineToolCompleted,
 		Step:     step,
@@ -366,5 +389,8 @@ func (e *Engine) runSingleTool(
 		Metadata: mergedMeta,
 		Media:    out.Media,
 	})
+	if modelNotice != "" {
+		out.Output = appendToolOutputNotice(out.Output, modelNotice)
+	}
 	return out
 }

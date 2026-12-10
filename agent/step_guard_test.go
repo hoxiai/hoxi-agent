@@ -77,8 +77,8 @@ func TestGracefulFinalizeOnStepLimitAndExhaustedFallback(t *testing.T) {
 			case 1:
 				return "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"filePath\\\":\\\"app.go\\\"}\"}}]}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\ndata: [DONE]\n"
 			default:
-				if len(call.ToolNames) != 0 {
-					t.Errorf("expected graceful finalize pass to omit tools, got: %v", call.ToolNames)
+				if len(call.ToolNames) == 0 || call.ToolChoice != "none" {
+					t.Errorf("expected graceful finalize pass to preserve tools with tool_choice=none for KV cache reuse, got tools=%d tool_choice=%v", len(call.ToolNames), call.ToolChoice)
 				}
 				return "data: {\"choices\":[{\"delta\":{\"content\":\"Handoff summary: inspected app.go; ready to apply edits next turn.\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
 			}

@@ -16,10 +16,12 @@ const (
 	tokenUnitsDivisor = 15
 	mediaBlockUnits   = 1600 * tokenUnitsDivisor
 
-	// Pricing-cliff models (e.g. Claude / Gemini with 2x >200K input pricing)
-	// stay safely below the 200K cliff when measured in real tokens.
+	// Pricing-cliff models (e.g. Claude / Gemini with 2x >200K input pricing,
+	// or GPT-5.4 / GPT-5.4-pro with 2x >272K input pricing) stay below their cliff.
 	cliffRegularCompactTriggerTokens = 160000
 	cliffRegularCompactHardCapTokens = 185000
+	cliff272KCompactTriggerTokens    = 215000
+	cliff272KCompactHardCapTokens    = 255000
 
 	// Flat-pricing medium large windows (256K–400K) and ultra-large windows
 	// (>400K, e.g. 1M Codex/GPT-5/6) preserve warm prompt caches much longer
@@ -117,19 +119,6 @@ type turnContextThresholds struct {
 	hardCapTokens int
 }
 
-// hasLongContextPricingCliff reports whether modelID belongs to a model family
-// that typically applies a 2x long-context pricing cliff above 200K tokens.
-func hasLongContextPricingCliff(modelID string) bool {
-	lower := strings.ToLower(strings.TrimSpace(modelID))
-	if lower == "" {
-		return false
-	}
-	return strings.Contains(lower, "claude") ||
-		strings.Contains(lower, "gemini-2.5") ||
-		strings.Contains(lower, "gemini-3") ||
-		strings.Contains(lower, "gemini-4")
-}
-
 // resolveTurnContextThresholds computes real-token pruning and proactive
 // compaction ceilings scaled to the model's actual context window and pricing
 // cliff profile, always leaving room for output generation.
@@ -158,6 +147,9 @@ func resolveTurnContextThresholds(target llm.StreamTarget) turnContextThresholds
 	case !target.NoLongContextCliff && hasLongContextPricingCliff(target.ModelID):
 		triggerCap = min(contextLimit*compactTriggerPercent/100, cliffRegularCompactTriggerTokens)
 		hardCap = min(contextLimit*compactHardCapPercent/100, cliffRegularCompactHardCapTokens)
+	case !target.NoLongContextCliff && contextLimit > 272000 && hasOpenAI272KPricingCliff(target.ModelID):
+		triggerCap = min(contextLimit*compactTriggerPercent/100, cliff272KCompactTriggerTokens)
+		hardCap = min(contextLimit*compactHardCapPercent/100, cliff272KCompactHardCapTokens)
 	case contextLimit <= 400000:
 		triggerCap = min(contextLimit*compactTriggerPercent/100, mediumWindowCompactTriggerTokens)
 		hardCap = min(contextLimit*85/100, mediumWindowCompactHardCapTokens)

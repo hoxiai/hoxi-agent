@@ -110,6 +110,7 @@ type ModelRequest struct {
 	SystemSuffix string
 	Messages     []Message
 	Tools        []ToolSpec
+	DisableTools bool
 	MaxTokens    int
 	Effort       string
 	FastMode     bool

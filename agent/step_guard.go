@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hoxiai/hoxi-agent/llm"
 )
 
 const (
@@ -154,15 +157,20 @@ func (g *stepLoopGuard) ResetOnCompaction() {
 }
 
 func (g *stepLoopGuard) CheckBeforeExecute(call ToolCall) (blocked bool, msg string) {
+	blocked, _, msg = g.CheckBeforeExecuteWithNotice(call)
+	return blocked, msg
+}
+
+func (g *stepLoopGuard) CheckBeforeExecuteWithNotice(call ToolCall) (blocked bool, warnNotice, blockMsg string) {
 	if g == nil {
-		return false, ""
+		return false, "", ""
 	}
 	key := canonicalToolSignature(call)
 	g.mu.Lock()
 	failCount := g.failedCallsSinceSuccess[key]
 	if failCount >= identicalFailBlockCount {
 		g.mu.Unlock()
-		return true, fmt.Sprintf(
+		return true, "", fmt.Sprintf(
 			"[loop guard] Blocked repeated failing %s call (already failed %d consecutive times with identical arguments and no intervening successful workspace change). Inspect the prior error and adjust your arguments or approach.",
 			call.Name, failCount,
 		)
@@ -172,15 +180,21 @@ func (g *stepLoopGuard) CheckBeforeExecute(call ToolCall) (blocked bool, msg str
 		g.readsSinceMutation[key] = count
 		g.mu.Unlock()
 		if count >= identicalReadBlockCount {
-			return true, fmt.Sprintf(
+			return true, "", fmt.Sprintf(
 				"[loop guard] Blocked repeated %s call (#%d with identical arguments and no workspace edits or commands in between). Use the output already in context, read a different offset/file, or proceed with your edit/summary.",
 				call.Name, count,
 			)
 		}
-		return false, ""
+		if count == identicalReadWarnCount {
+			return false, fmt.Sprintf(
+				"[loop guard notice: identical %s call executed %d times without intervening workspace changes; avoid repeating this exact call]",
+				call.Name, count,
+			), ""
+		}
+		return false, "", ""
 	}
 	g.mu.Unlock()
-	return false, ""
+	return false, "", ""
 }
 
 func (g *stepLoopGuard) ObserveStepCalls(calls []ToolCall, results []ToolOutput, isReadOnly func(string) bool) {
@@ -218,12 +232,6 @@ func (g *stepLoopGuard) ObserveStepCalls(calls []ToolCall, results []ToolOutput,
 			key := canonicalToolSignature(c)
 			if succeeded {
 				delete(g.failedCallsSinceSuccess, key)
-				if cnt := g.readsSinceMutation[key]; cnt == identicalReadWarnCount {
-					results[i].Output = strings.TrimRight(results[i].Output, "\n") + fmt.Sprintf(
-						"\n\n[loop guard notice: identical %s call executed %d times without intervening workspace changes; avoid repeating this exact call]",
-						c.Name, cnt,
-					)
-				}
 			} else if !strings.HasPrefix(results[i].Output, "[loop guard] Blocked ") {
 				if g.readsSinceMutation[key] > 0 {
 					g.readsSinceMutation[key]--
@@ -263,6 +271,43 @@ func stepBudgetNoticeLead(maxSteps int) int {
 	return lead
 }
 
+func appendToolOutputNotice(base, notice string) string {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return base
+	}
+	trimmed := strings.TrimRight(base, "\n")
+	if trimmed == "" {
+		return notice
+	}
+	return trimmed + "\n\n" + notice
+}
+
+func cloneToolMetaWithNotice(meta map[string]any, notice string) map[string]any {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return meta
+	}
+	out := make(map[string]any, len(meta)+1)
+	for k, v := range meta {
+		out[k] = v
+	}
+	out["modelOutputNotice"] = notice
+	return out
+}
+
+func stepBudgetNoticeText(step, maxSteps int) string {
+	lead := stepBudgetNoticeLead(maxSteps)
+	if lead <= 0 || step != maxSteps-lead {
+		return ""
+	}
+	remaining := maxSteps - step
+	return fmt.Sprintf(
+		"[step budget notice: %d/%d steps used (%d remaining). Stop broad exploration now; complete edits, run targeted verification, and prepare your concise final summary.]",
+		step, maxSteps, remaining,
+	)
+}
+
 // maybeAppendStepBudgetNotice injects a one-time wind-down hint into the last
 // tool output when a turn approaches its step budget, avoiding mid-task abrupt
 // tool cutoff without mutating the cached system prompt prefix.
@@ -270,22 +315,12 @@ func maybeAppendStepBudgetNotice(step, maxSteps int, results []ToolOutput) {
 	if len(results) == 0 {
 		return
 	}
-	lead := stepBudgetNoticeLead(maxSteps)
-	if lead <= 0 || step != maxSteps-lead {
+	notice := stepBudgetNoticeText(step, maxSteps)
+	if notice == "" {
 		return
 	}
-	remaining := maxSteps - step
-	notice := fmt.Sprintf(
-		"[step budget notice: %d/%d steps used (%d remaining). Stop broad exploration now; complete edits, run targeted verification, and prepare your concise final summary.]",
-		step, maxSteps, remaining,
-	)
 	last := len(results) - 1
-	trimmed := strings.TrimRight(results[last].Output, "\n")
-	if trimmed == "" {
-		results[last].Output = notice
-	} else {
-		results[last].Output = trimmed + "\n\n" + notice
-	}
+	results[last].Output = appendToolOutputNotice(results[last].Output, notice)
 }
 
 var errFinalizerSteered = errors.New("tool-free finalizer yielded to steering")
@@ -326,22 +361,42 @@ func (e *Engine) runGracefulFinalizeStep(
 	}
 	systemSuffix := strings.TrimSpace(req.SystemSuffix)
 	fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
-	finalMsgs, _ = e.applyCompactWithBudget(finalMsgs, fullSystem, req.WorktreeDir, *st.toolSpecs, *st.compactLimit, *st.contextThresholds, st.tokenTracker)
-	httpReq, err := drv.BuildRequest(ModelRequest{
-		SessionID:    req.SessionID,
-		CacheKey:     req.CacheKey,
-		Target:       target,
-		System:       systemPrompt,
-		SystemSuffix: systemSuffix,
-		Messages:     finalMsgs,
-		Tools:        nil,
-		MaxTokens:    maxOut,
-		Effort:       *st.effectiveEffort,
-	})
+	// Preserve warm KV prompt caches under hardCapTokens instead of pruning mid-prefix
+	// on the final synthesis step.
+	deferPrune := st.tokenTracker != nil &&
+		(st.tokenTracker.IsPrefixCacheWarm() || st.tokenTracker.avoidInPlacePrune || st.tokenTracker.awaitingCacheWarmProbe || st.tokenTracker.probeCrossTurnCache) &&
+		st.tokenTracker.EstimateTotalTokens(finalMsgs, fullSystem, *st.toolSpecs) <= st.contextThresholds.hardCapTokens
+	if !deferPrune {
+		finalMsgs, _ = e.applyCompactWithBudget(finalMsgs, fullSystem, req.WorktreeDir, *st.toolSpecs, *st.compactLimit, *st.contextThresholds, st.tokenTracker)
+	}
+	// Keep the active tool schemas in the prefix with tool_choice="none" so the
+	// final summary hits the warm prompt cache instead of triggering a full cold
+	// prefill; fall back to Tools=nil only if an upstream proxy rejects tool_choice.
+	preserveTools := len(*st.toolSpecs) > 0
+	buildFinalizeReq := func(keepTools bool) (llm.StreamHTTPRequest, error) {
+		var tools []ToolSpec
+		if keepTools {
+			tools = *st.toolSpecs
+		}
+		return drv.BuildRequest(ModelRequest{
+			SessionID:    req.SessionID,
+			CacheKey:     req.CacheKey,
+			Target:       target,
+			System:       systemPrompt,
+			SystemSuffix: systemSuffix,
+			Messages:     finalMsgs,
+			Tools:        tools,
+			DisableTools: keepTools,
+			MaxTokens:    maxOut,
+			Effort:       *st.effectiveEffort,
+		})
+	}
+	httpReq, err := buildFinalizeReq(preserveTools)
 	if err != nil {
 		return nil, nil // Preserve the step-limit error if synthesis could not be started.
 	}
 	step := stepBudget + 1
+	retriedWithoutTools := false
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -352,6 +407,15 @@ func (e *Engine) runGracefulFinalizeStep(
 		headerLatency := time.Since(openStarted)
 		if openErr != nil {
 			cancelStepStream()
+			if preserveTools && !retriedWithoutTools && isUnsupportedToolChoiceError(openErr) {
+				retriedWithoutTools = true
+				preserveTools = false
+				if fallbackReq, fErr := buildFinalizeReq(false); fErr == nil {
+					httpReq = fallbackReq
+					attempt--
+					continue
+				}
+			}
 			if attempt > 0 {
 				return nil, emptyReplyRecoveryFailure(ctx, openErr)
 			}
@@ -416,6 +480,20 @@ func finishGracefulFinalizeStep(streamed stepStreamResult, step int, emit func(E
 		finalBlocks = append(finalBlocks, b)
 	}
 	return finalBlocks
+}
+
+func isUnsupportedToolChoiceError(err error) bool {
+	if err == nil || isContextOverflowError(err) {
+		return false
+	}
+	var httpErr *llm.StreamHTTPError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		if httpErr.StatusCode != http.StatusBadRequest && httpErr.StatusCode != http.StatusUnprocessableEntity {
+			return false
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "tool_choice") || strings.Contains(lower, "toolconfig") || strings.Contains(lower, "tool_config")
 }
 
 func appendAssistantBlocks(msgs []Message, blocks []ContentBlock) []Message {

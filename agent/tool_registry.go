@@ -172,16 +172,16 @@ func (r *BuiltinToolRegistry) Execute(
 		if _, builtin := t.(*applyPatchTool); builtin {
 			patch, err = preparePatch(call.Input)
 			if err != nil {
-				return ToolOutput{Title: call.Name, IsError: true}, err
+				return ToolOutput{Title: call.Name, Output: err.Error(), IsError: true}, err
 			}
 			request.PatchBody = patch.body
 			request.PatchTargets, request.PatchRemoves, err = patch.permissionTargets(tc.WorktreeDir)
 			if err != nil {
-				return ToolOutput{Title: call.Name, IsError: true}, err
+				return ToolOutput{Title: call.Name, Output: err.Error(), IsError: true}, err
 			}
 			patch.files, request.PatchRealTargets, err = bindPatchFiles(request.PatchTargets)
 			if err != nil {
-				return ToolOutput{Title: call.Name, IsError: true}, err
+				return ToolOutput{Title: call.Name, Output: err.Error(), IsError: true}, err
 			}
 			defer patch.files.close()
 		}

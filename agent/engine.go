@@ -722,8 +722,7 @@ stepLoop:
 				break
 			}
 		}
-		results := e.executeToolCalls(ctx, execReq, origMode, agentMap, cfgDoc, rulesTracker, msgs, step, streamed.toolCalls, loopGuard, nextPartID, emit)
-		maybeAppendStepBudgetNotice(step, maxSteps, results)
+		results := e.executeToolCalls(ctx, execReq, origMode, agentMap, cfgDoc, rulesTracker, msgs, step, streamed.toolCalls, stepBudgetNoticeText(step, maxSteps), loopGuard, nextPartID, emit)
 		resultBlocks := make([]ContentBlock, 0, len(results))
 		promoteToBuild := false
 		for i, res := range results {

@@ -199,14 +199,26 @@ func isSteerInterruptibleReadTool(name string) bool {
 }
 
 func emitSteerSkippedTool(step int, call ToolCall, partID string, emit func(EngineEvent)) ToolOutput {
-	return emitSteerAbortedTool(step, call, partID, steerSkippedToolMessage, true, emit)
+	return emitSteerAbortedToolWithNotice(step, call, partID, steerSkippedToolMessage, true, "", emit)
+}
+
+func emitSteerSkippedToolWithNotice(step int, call ToolCall, partID, notice string, emit func(EngineEvent)) ToolOutput {
+	return emitSteerAbortedToolWithNotice(step, call, partID, steerSkippedToolMessage, true, notice, emit)
 }
 
 func emitSteerCancelledTool(step int, call ToolCall, partID string, emit func(EngineEvent)) ToolOutput {
-	return emitSteerAbortedTool(step, call, partID, steerCancelToolMessage, false, emit)
+	return emitSteerAbortedToolWithNotice(step, call, partID, steerCancelToolMessage, false, "", emit)
+}
+
+func emitSteerCancelledToolWithNotice(step int, call ToolCall, partID, notice string, emit func(EngineEvent)) ToolOutput {
+	return emitSteerAbortedToolWithNotice(step, call, partID, steerCancelToolMessage, false, notice, emit)
 }
 
 func emitSteerAbortedTool(step int, call ToolCall, partID, msg string, skipped bool, emit func(EngineEvent)) ToolOutput {
+	return emitSteerAbortedToolWithNotice(step, call, partID, msg, skipped, "", emit)
+}
+
+func emitSteerAbortedToolWithNotice(step int, call ToolCall, partID, msg string, skipped bool, notice string, emit func(EngineEvent)) ToolOutput {
 	var inputMap map[string]any
 	_ = json.Unmarshal(call.Input, &inputMap)
 	meta := map[string]any{
@@ -218,6 +230,9 @@ func emitSteerAbortedTool(step int, call ToolCall, partID, msg string, skipped b
 	}
 	if call.BlockOrder > 0 {
 		meta["blockOrder"] = call.BlockOrder
+	}
+	if strings.TrimSpace(notice) != "" {
+		meta["modelOutputNotice"] = strings.TrimSpace(notice)
 	}
 	emit(EngineEvent{
 		Kind:      EngineToolError,
@@ -232,7 +247,7 @@ func emitSteerAbortedTool(step int, call ToolCall, partID, msg string, skipped b
 	})
 	return ToolOutput{
 		Title:    call.Name,
-		Output:   msg,
+		Output:   appendToolOutputNotice(msg, notice),
 		IsError:  true,
 		Metadata: meta,
 	}
@@ -300,7 +315,7 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 
 	if newEffort != "" {
 		if strings.EqualFold(newEffort, "off") || strings.EqualFold(newEffort, "none") {
-			*st.effectiveEffort = ""
+			*st.effectiveEffort = "none"
 		} else {
 			*st.effectiveEffort = newEffort
 		}

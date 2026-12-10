@@ -193,6 +193,9 @@ func (d *anthropicDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest,
 			tools = append(tools, entry)
 		}
 		payload["tools"] = tools
+		if req.DisableTools {
+			payload["tool_choice"] = map[string]string{"type": "none"}
+		}
 	}
 	thinking, effort, err := anthropicThinking(req, maxTokens)
 	if err != nil {

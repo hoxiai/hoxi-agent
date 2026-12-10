@@ -167,9 +167,14 @@ func buildSystemPromptWithRules(worktreeDir, callerSystem, driverPatch, effectiv
 }
 
 func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) (string, RulesLoadResult) {
+	staticCaller := strings.TrimSpace(callerSystem)
+	var dynamicTail string
+	if subtaskDepth == 0 && !strings.Contains(callerSystem, "<inherited_parent_constraints>") {
+		staticCaller, dynamicTail = splitCallerSystemDynamicTail(callerSystem)
+	}
 	var b strings.Builder
-	if strings.TrimSpace(callerSystem) != "" {
-		b.WriteString(strings.TrimSpace(callerSystem))
+	if staticCaller != "" {
+		b.WriteString(staticCaller)
 		b.WriteString("\n\n")
 	}
 	if strings.TrimSpace(driverPatch) != "" {
@@ -200,6 +205,13 @@ func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch,
 			b.WriteString("\n\n")
 		}
 	}
+	// Place semi-dynamic host blocks (<project_memory>, skill catalog) after static
+	// guidelines, environment, and project_instructions so edits to memory or skills
+	// do not invalidate the static KV-cache prefix.
+	if dynamicTail != "" {
+		b.WriteString(dynamicTail)
+		b.WriteString("\n\n")
+	}
 	// Place Plan-mode consent guidance at the tail so promoting Plan -> Build
 	// preserves the entire static guidelines + environment + project_instructions prefix.
 	// External PM/QA portal sessions have no desktop plan_consent UI and manage
@@ -209,6 +221,57 @@ func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch,
 		b.WriteString("\n\n")
 	}
 	return strings.TrimSpace(b.String()), rulesRes
+}
+
+// splitCallerSystemDynamicTail separates semi-dynamic host blocks (<project_memory>
+// and the <available_skills> / on-demand skill catalog) from static caller instructions
+// so buildSystemPromptWithRulesForTarget can emit all static blocks first.
+func splitCallerSystemDynamicTail(callerSystem string) (staticHead, dynamicTail string) {
+	rest := strings.TrimSpace(callerSystem)
+	if rest == "" {
+		return "", ""
+	}
+	var tailParts []string
+	if mems := extractAllTaggedSections(rest, "<project_memory>", "</project_memory>"); len(mems) > 0 {
+		tailParts = append(tailParts, mems...)
+		rest = stripTaggedSection(rest, "<project_memory>", "</project_memory>")
+	}
+	if strings.Contains(rest, "<available_skills>") || strings.Contains(rest, nativeOnDemandSkillsCue) {
+		var skillParts []string
+		hasIntro := strings.Contains(rest, nativeSkillCatalogIntro)
+		avails := extractAllTaggedSections(rest, "<available_skills>", "</available_skills>")
+		if len(avails) > 0 {
+			if hasIntro {
+				skillParts = append(skillParts, nativeSkillCatalogIntro+"\n"+avails[0])
+				skillParts = append(skillParts, avails[1:]...)
+			} else {
+				skillParts = append(skillParts, avails...)
+			}
+			rest = stripTaggedSection(rest, "<available_skills>", "</available_skills>")
+		}
+		lines := strings.Split(rest, "\n")
+		kept := make([]string, 0, len(lines))
+		var onDemand []string
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if len(avails) > 0 && trimmed == nativeSkillCatalogIntro {
+				continue
+			}
+			if strings.HasPrefix(trimmed, nativeOnDemandSkillsCue) {
+				onDemand = append(onDemand, trimmed)
+				continue
+			}
+			kept = append(kept, line)
+		}
+		rest = strings.TrimSpace(strings.Join(kept, "\n"))
+		if len(onDemand) > 0 {
+			skillParts = append(skillParts, strings.Join(onDemand, "\n"))
+		}
+		if len(skillParts) > 0 {
+			tailParts = append(tailParts, strings.Join(skillParts, "\n"))
+		}
+	}
+	return strings.TrimSpace(rest), strings.TrimSpace(strings.Join(tailParts, "\n\n"))
 }
 
 // appendSystemPromptSuffix appends per-subtask dynamic metadata at the tail of

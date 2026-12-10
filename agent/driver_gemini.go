@@ -255,6 +255,11 @@ func (d *geminiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, er
 			decls = append(decls, buildGeminiFunctionDeclaration(t))
 		}
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
+		if req.DisableTools {
+			payload["toolConfig"] = map[string]any{
+				"functionCallingConfig": map[string]any{"mode": "NONE"},
+			}
+		}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

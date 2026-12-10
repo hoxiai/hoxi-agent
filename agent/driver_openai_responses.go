@@ -188,6 +188,9 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 		}
 		payload["tools"] = tools
 		payload["parallel_tool_calls"] = true
+		if req.DisableTools {
+			payload["tool_choice"] = "none"
+		}
 	}
 	if codexBackend {
 		llm.NormalizeCodexResponsesMap(payload)

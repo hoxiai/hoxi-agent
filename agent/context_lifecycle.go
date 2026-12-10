@@ -2,9 +2,37 @@ package agent
 
 import (
 	"context"
+	"regexp"
+	"strings"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
+
+var openAI272KCliffModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.4(?:-pro)?(?:$|-\d{4}-\d\d-\d\d$)`)
+
+// hasLongContextPricingCliff reports whether modelID belongs to a model family
+// that typically applies a 2x long-context pricing cliff above 200K tokens.
+func hasLongContextPricingCliff(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "claude") ||
+		strings.Contains(lower, "gemini-2.5") ||
+		strings.Contains(lower, "gemini-3") ||
+		strings.Contains(lower, "gemini-4")
+}
+
+// hasOpenAI272KPricingCliff reports whether modelID is a 1M-window GPT-5.4 tier
+// subject to OpenAI's 2x input / 1.5x output pricing cliff above 272K tokens
+// (excluding 400K flat-pricing codex/mini/nano variants).
+func hasOpenAI272KPricingCliff(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	return openAI272KCliffModelRe.MatchString(lower)
+}
 
 const maxProactiveCompactions = 6
 
