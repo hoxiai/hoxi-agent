@@ -29,6 +29,7 @@ var defaultStepRetryDelays = []time.Duration{
 type TurnRequest struct {
 	relaxedScreenshotBudget bool
 	commandLogs             *turnCommandLogs
+	writeSubtaskGuard       *writeSubtaskRelayGuard
 	SessionID               string
 	CacheKey                string
 	WorktreeDir             string
@@ -183,6 +184,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	}
 	if execReq.commandLogs == nil {
 		execReq.commandLogs = &turnCommandLogs{}
+	}
+	if req.SubtaskDepth == 0 {
+		execReq.writeSubtaskGuard = newWriteSubtaskRelayGuard(cfgDoc)
 	}
 
 	maxSteps, autoScaledSteps := resolveEffectiveMaxSteps(req.MaxSteps, effectiveMode, req.SubtaskDepth, cfgDoc)

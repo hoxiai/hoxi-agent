@@ -300,6 +300,9 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 	if st.req == nil || st.req.SubtaskDepth > 0 || st.req.Steer == nil {
 		return
 	}
+	if st.execReq != nil && st.execReq.writeSubtaskGuard != nil {
+		st.execReq.writeSubtaskGuard.Reset()
+	}
 	cfgSrc, ok := st.req.Steer.(SteerConfigSource)
 	if !ok || cfgSrc == nil {
 		return

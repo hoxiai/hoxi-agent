@@ -12,7 +12,7 @@ type subtaskTool struct{}
 func (t *subtaskTool) Name() string     { return "task" }
 func (t *subtaskTool) IsReadOnly() bool { return true }
 func (t *subtaskTool) Description() string {
-	return "Delegate broad research, cold-eyed diff review, or a cohesive multi-step subtask to an isolated in-process subagent ('executor', 'explore', 'scout', 'review', 'general', or custom ID). Skip for simple questions, 1–3 known files, or small edits. Read-only subagents run concurrently; write-capable ones run serially in the shared worktree."
+	return "Delegate broad read-only research ('explore'/'scout'), cold-eyed diff review ('review'), or a self-contained subtask ('executor'/'general'/custom) to an isolated in-process subagent. Prefer direct edits in the main turn for sequential or shared-context work; do NOT chain many fresh write subagents—pass resume='<subagent_id>' to continue a prior thread. Read-only subagents run concurrently; write-capable ones run serially and return a factual <subtask_receipt>."
 }
 func (t *subtaskTool) Parameters() map[string]any {
 	return map[string]any{

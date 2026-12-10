@@ -59,13 +59,14 @@ type executorCommandRecord struct {
 }
 
 type executorReceiptTracker struct {
-	mu              sync.Mutex
-	worktreeDir     string
-	maxStep         int
-	editedFiles     []string
-	editedSet       map[string]bool
-	commands        []executorCommandRecord
-	yieldedForSteer bool
+	mu               sync.Mutex
+	worktreeDir      string
+	maxStep          int
+	editedFiles      []string
+	editedSet        map[string]bool
+	commands         []executorCommandRecord
+	yieldedForSteer  bool
+	stepLimitReached bool
 }
 
 func newExecutorReceiptTracker(worktreeDir string) *executorReceiptTracker {
@@ -110,6 +111,12 @@ func (t *executorReceiptTracker) RecordToolEvent(evt EngineEvent) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if evt.Kind == EngineTurnFinish {
+		if reached, _ := evt.Metadata["stepLimitReached"].(bool); reached {
+			t.stepLimitReached = true
+		}
+		return
+	}
 	if evt.Step > t.maxStep {
 		t.maxStep = evt.Step
 	}
@@ -119,9 +126,11 @@ func (t *executorReceiptTracker) RecordToolEvent(evt EngineEvent) {
 	name := strings.ToLower(strings.TrimSpace(evt.ToolName))
 	switch name {
 	case "write", "edit", "multiedit":
-		if p := t.normalizePath(extractStringField(evt.Input, "filePath", "path")); p != "" && !t.editedSet[p] {
-			t.editedSet[p] = true
-			t.editedFiles = append(t.editedFiles, p)
+		if evt.Kind == EngineToolCompleted {
+			if p := t.normalizePath(extractStringField(evt.Input, "filePath", "path")); p != "" && !t.editedSet[p] {
+				t.editedSet[p] = true
+				t.editedFiles = append(t.editedFiles, p)
+			}
 		}
 	case "bash":
 		cmd := strings.TrimSpace(extractStringField(evt.Input, "command", "cmd"))
@@ -156,15 +165,35 @@ func (t *executorReceiptTracker) MarkYieldedForSteer() {
 	t.mu.Unlock()
 }
 
+func (t *executorReceiptTracker) StepLimitReached() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stepLimitReached
+}
+
 func (t *executorReceiptTracker) FormatReceipt(providerID, modelID string, resumed bool) string {
+	return t.FormatReceiptWithTag("executor_receipt", "", providerID, modelID, resumed)
+}
+
+func (t *executorReceiptTracker) FormatReceiptWithTag(tag, subagentType, providerID, modelID string, resumed bool) string {
 	if t == nil {
 		return ""
+	}
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		tag = "subtask_receipt"
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	var b strings.Builder
-	b.WriteString("<executor_receipt>\n")
+	fmt.Fprintf(&b, "<%s>\n", tag)
+	if sub := strings.TrimSpace(subagentType); sub != "" {
+		fmt.Fprintf(&b, "agent: %s\n", sub)
+	}
 	if providerID != "" && modelID != "" {
 		fmt.Fprintf(&b, "model: %s/%s\n", providerID, modelID)
 	}
@@ -178,6 +207,9 @@ func (t *executorReceiptTracker) FormatReceipt(providerID, modelID string, resum
 	}
 	if t.yieldedForSteer {
 		b.WriteString("status: yielded_for_user_steer\n")
+	} else if t.stepLimitReached {
+		b.WriteString("status: step_limit_reached\n")
+		b.WriteString("note: step budget exhausted; pass resume with subagent_id if follow-up work remains\n")
 	}
 	if len(t.editedFiles) > 0 {
 		limit := len(t.editedFiles)
@@ -202,7 +234,7 @@ func (t *executorReceiptTracker) FormatReceipt(providerID, modelID string, resum
 			fmt.Fprintf(&b, "- [%s] %s\n", status, c.Command)
 		}
 	}
-	b.WriteString("</executor_receipt>")
+	fmt.Fprintf(&b, "</%s>", tag)
 	return b.String()
 }
 

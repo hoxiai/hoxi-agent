@@ -175,6 +175,19 @@ func (e *Engine) runSubtask(
 		childReadOnly = true
 	}
 
+	trackFreshWrite := !childReadOnly && !isOrchExecutor && resumed == nil && strings.TrimSpace(req.ResumeID) == "" && parent.writeSubtaskGuard != nil
+	reservedReleased := false
+	if trackFreshWrite {
+		if guardErr := parent.writeSubtaskGuard.Reserve(subType); guardErr != nil {
+			return SubtaskResult{Summary: guardErr.Error(), SubagentType: subType, ReadOnly: childReadOnly}, guardErr
+		}
+		defer func() {
+			if !reservedReleased {
+				parent.writeSubtaskGuard.Finish(false, "")
+			}
+		}()
+	}
+
 	if decision == "ask" {
 		if parent.PermissionHook == nil {
 			err := fmt.Errorf("subagent %q requires explicit approval by task permission policy", subType)
@@ -275,8 +288,14 @@ func (e *Engine) runSubtask(
 	}
 	childCacheKey := buildSubtaskCacheKey(parent, req, subType)
 	var receipt *executorReceiptTracker
-	if isOrchExecutor {
+	if !childReadOnly {
 		receipt = newExecutorReceiptTracker(parent.WorktreeDir)
+	}
+	receiptTag := "subtask_receipt"
+	receiptAgent := subType
+	if isOrchExecutor {
+		receiptTag = "executor_receipt"
+		receiptAgent = ""
 	}
 
 	startMeta := map[string]any{
@@ -305,7 +324,7 @@ func (e *Engine) runSubtask(
 
 	var latestText string
 	var childMutated, completedMutation bool
-	var childTruncated bool
+	var childTruncated, childStepLimitReached bool
 	var capturedMsgs []Message
 	var mu sync.Mutex
 	var childHistory []Message
@@ -391,9 +410,15 @@ func (e *Engine) runSubtask(
 					parentEmit(evt)
 				}
 			case EngineTurnFinish:
-				if isTruncatedFinishReason(evt.Finish) {
+				stepLimit, _ := evt.Metadata["stepLimitReached"].(bool)
+				if isTruncatedFinishReason(evt.Finish) || stepLimit {
 					mu.Lock()
-					childTruncated = true
+					if isTruncatedFinishReason(evt.Finish) {
+						childTruncated = true
+					}
+					if stepLimit {
+						childStepLimitReached = true
+					}
 					mu.Unlock()
 				}
 			case EngineTurnUsage, EngineSummaryUsage:
@@ -436,6 +461,7 @@ func (e *Engine) runSubtask(
 	res.Mutated = childMutated
 	res.CompletedMutation = completedMutation
 	wasTruncated := childTruncated
+	stepLimitReached := childStepLimitReached
 	summary := strings.TrimSpace(latestText)
 	mu.Unlock()
 	if parentEmit != nil && req.ParentCallID != "" {
@@ -443,11 +469,14 @@ func (e *Engine) runSubtask(
 		if subErr != nil {
 			errStr = subErr.Error()
 		}
-		endMeta := make(map[string]any, len(startMeta)+2)
+		endMeta := make(map[string]any, len(startMeta)+3)
 		for k, v := range startMeta {
 			endMeta[k] = v
 		}
 		endMeta["mutated"] = res.Mutated
+		if stepLimitReached {
+			endMeta["stepLimitReached"] = true
+		}
 		var httpErr *llm.StreamHTTPError
 		if subErr != nil && errors.As(subErr, &httpErr) && httpErr != nil && httpErr.StatusCode > 0 {
 			endMeta["statusCode"] = httpErr.StatusCode
@@ -461,6 +490,10 @@ func (e *Engine) runSubtask(
 	}
 
 	if subErr != nil {
+		if trackFreshWrite {
+			reservedReleased = true
+			parent.writeSubtaskGuard.Finish(res.Mutated, "")
+		}
 		if strings.EqualFold(subType, "executor") {
 			// The failed run is never saved; resuming the older sticky thread would
 			// replay history that lacks this run's work.
@@ -468,7 +501,7 @@ func (e *Engine) runSubtask(
 		}
 		errSummary := formatSubtaskFailureSummary(subErr, summary)
 		if receipt != nil {
-			if block := receipt.FormatReceipt(childProv, childModel, resumed != nil); block != "" {
+			if block := receipt.FormatReceiptWithTag(receiptTag, receiptAgent, childProv, childModel, resumed != nil); block != "" {
 				errSummary = strings.TrimRight(errSummary, "\n") + "\n\n" + block
 			}
 		}
@@ -497,10 +530,20 @@ func (e *Engine) runSubtask(
 	} else if strings.EqualFold(subType, "executor") {
 		clearLatestSessionExecutor(parent.SessionID)
 	}
+	var budgetNotice string
+	if trackFreshWrite {
+		reservedReleased = true
+		budgetNotice = parent.writeSubtaskGuard.Finish(true, res.SubtaskID)
+	} else if !childReadOnly && !isOrchExecutor && parent.writeSubtaskGuard != nil && res.SubtaskID != "" {
+		parent.writeSubtaskGuard.RecordResumable(res.SubtaskID)
+	}
 	if receipt != nil {
-		if block := receipt.FormatReceipt(childProv, childModel, resumed != nil); block != "" {
+		if block := receipt.FormatReceiptWithTag(receiptTag, receiptAgent, childProv, childModel, resumed != nil); block != "" {
 			summary = strings.TrimRight(summary, "\n") + "\n\n" + block
 		}
+	}
+	if budgetNotice != "" {
+		summary = strings.TrimRight(summary, "\n") + "\n\n" + budgetNotice
 	}
 	res.Summary = summary
 	return res, nil

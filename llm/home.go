@@ -21,6 +21,24 @@ func SetGlobalHomeDirFunc(fn func() string) {
 	globalHomeDirMu.Unlock()
 }
 
+// PersistentHomeDir returns the host's configured global Hoxi directory when
+// wired via SetGlobalHomeDirFunc or explicitly set via HOXI_HOME.
+// Returning "" when neither is set keeps standalone unit tests isolated from
+// the developer's ~/.hoxi while enabling persistence whenever Hoxi or HOXI_HOME
+// is active.
+func PersistentHomeDir() string {
+	globalHomeDirMu.RLock()
+	fn := globalHomeDirFn
+	globalHomeDirMu.RUnlock()
+	if fn != nil {
+		return strings.TrimSpace(fn())
+	}
+	if custom := strings.TrimSpace(os.Getenv("HOXI_HOME")); custom != "" {
+		return filepath.Clean(custom)
+	}
+	return ""
+}
+
 func resolveGlobalHomeDir() string {
 	globalHomeDirMu.RLock()
 	fn := globalHomeDirFn

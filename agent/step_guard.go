@@ -471,7 +471,12 @@ func finishGracefulFinalizeStep(streamed stepStreamResult, step int, emit func(E
 	} else if strings.EqualFold(streamed.stepFinish, "content_filter") {
 		outFinish = "content_filter"
 	}
-	emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: outFinish})
+	emit(EngineEvent{
+		Kind:     EngineTurnFinish,
+		Step:     step,
+		Finish:   outFinish,
+		Metadata: map[string]any{"stepLimitReached": true},
+	})
 	var finalBlocks []ContentBlock
 	for _, b := range streamed.asstBlocks {
 		if b.Type == ContentToolUse {
