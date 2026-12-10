@@ -166,6 +166,8 @@ var quotaExhaustedMarkers = []string{
 	"insufficient quota",
 	"exceeded your current quota",
 	"quota exceeded for",
+	"subscription quota exceeded",
+	"subscription_quota_exceeded",
 	"insufficient balance",
 	"insufficient_balance",
 	"insufficient credits",

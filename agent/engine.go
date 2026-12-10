@@ -317,7 +317,9 @@ stepLoop:
 			return ctx.Err()
 		}
 		if req.SubtaskDepth > 0 && hasPendingSteer(req.yieldOnParentSteer) {
-			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
+			yieldText := subtaskYieldText(req)
+			msgs = appendAssistantBlocks(msgs, []ContentBlock{{Type: ContentText, Text: yieldText}})
+			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: yieldText})
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 			return nil
 		}
@@ -647,7 +649,9 @@ stepLoop:
 				if streamed.visibleTextLen == 0 {
 					discardAbortedThinkingParts(step, streamed.emittedThinkPartIDs, emit)
 				}
-				emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
+				yieldText := subtaskYieldText(req)
+				msgs = appendAssistantBlocks(msgs, []ContentBlock{{Type: ContentText, Text: yieldText}})
+				emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: yieldText})
 				emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 				return nil
 			}
@@ -747,7 +751,9 @@ stepLoop:
 		}
 		msgs = append(msgs, Message{Role: RoleUser, Content: resultBlocks})
 		if req.SubtaskDepth > 0 && hasPendingSteer(req.yieldOnParentSteer) {
-			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: subtaskYieldText(req)})
+			yieldText := subtaskYieldText(req)
+			msgs = appendAssistantBlocks(msgs, []ContentBlock{{Type: ContentText, Text: yieldText}})
+			emit(EngineEvent{Kind: EngineTextEnd, Step: step, Text: yieldText})
 			emit(EngineEvent{Kind: EngineTurnFinish, Step: step, Finish: "stop"})
 			return nil
 		}

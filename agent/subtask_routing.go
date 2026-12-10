@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -442,11 +443,15 @@ func (e *Engine) runSubtask(
 		if subErr != nil {
 			errStr = subErr.Error()
 		}
-		endMeta := make(map[string]any, len(startMeta)+1)
+		endMeta := make(map[string]any, len(startMeta)+2)
 		for k, v := range startMeta {
 			endMeta[k] = v
 		}
 		endMeta["mutated"] = res.Mutated
+		var httpErr *llm.StreamHTTPError
+		if subErr != nil && errors.As(subErr, &httpErr) && httpErr != nil && httpErr.StatusCode > 0 {
+			endMeta["statusCode"] = httpErr.StatusCode
+		}
 		parentEmit(EngineEvent{
 			Kind:         EngineSubtaskEnd,
 			ParentCallID: req.ParentCallID,
@@ -461,10 +466,7 @@ func (e *Engine) runSubtask(
 			// replay history that lacks this run's work.
 			clearLatestSessionExecutor(parent.SessionID)
 		}
-		errSummary := summary
-		if errSummary == "" {
-			errSummary = subErr.Error()
-		}
+		errSummary := formatSubtaskFailureSummary(subErr, summary)
 		if receipt != nil {
 			if block := receipt.FormatReceipt(childProv, childModel, resumed != nil); block != "" {
 				errSummary = strings.TrimRight(errSummary, "\n") + "\n\n" + block
@@ -502,6 +504,24 @@ func (e *Engine) runSubtask(
 	}
 	res.Summary = summary
 	return res, nil
+}
+
+func formatSubtaskFailureSummary(subErr error, partialSummary string) string {
+	errMsg := ""
+	if subErr != nil {
+		errMsg = strings.TrimSpace(subErr.Error())
+	}
+	partial := strings.TrimSpace(partialSummary)
+	if errMsg == "" {
+		return partial
+	}
+	if partial == "" {
+		return errMsg
+	}
+	if strings.Contains(partial, errMsg) {
+		return partial
+	}
+	return "Subagent failed: " + errMsg + "\n\nPartial output before failure:\n" + partial
 }
 
 func isSubtaskToolMutating(toolName string, input map[string]any) bool {
