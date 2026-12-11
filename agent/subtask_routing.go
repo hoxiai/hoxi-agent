@@ -323,6 +323,8 @@ func (e *Engine) runSubtask(
 	}
 
 	var latestText string
+	var latestTextStep int
+	var sawToolSinceText bool
 	var childMutated, completedMutation bool
 	var childTruncated, childStepLimitReached bool
 	var capturedMsgs []Message
@@ -330,6 +332,10 @@ func (e *Engine) runSubtask(
 	var childHistory []Message
 	if resumed != nil {
 		childHistory = resumed.Messages
+		if resumed.ProviderID != "" && resumed.ModelID != "" &&
+			(resumed.ProviderID != childProv || resumed.ModelID != childModel) {
+			childHistory = stripThinkingBlocksForModelSwitch(cloneMessagesForSubtask(resumed.Messages))
+		}
 	}
 	var childRevisions *FileRevisionTracker
 	if resumed != nil && resumed.FileRevisions != nil {
@@ -384,8 +390,12 @@ func (e *Engine) runSubtask(
 						} else if !strings.Contains(latestText, evt.Text) {
 							latestText = latestText + "\n\n" + evt.Text
 						}
-					} else {
+					} else if latestText == "" || sawToolSinceText || (evt.Step > 0 && latestTextStep > 0 && evt.Step != latestTextStep) {
 						latestText = evt.Text
+						latestTextStep = evt.Step
+						sawToolSinceText = false
+					} else {
+						latestText = latestText + "\n\n" + evt.Text
 					}
 				}
 				mu.Unlock()
@@ -399,6 +409,9 @@ func (e *Engine) runSubtask(
 					parentEmit(evt)
 				}
 			case EngineToolRunning, EngineToolCompleted, EngineToolError:
+				mu.Lock()
+				sawToolSinceText = true
+				mu.Unlock()
 				if isSubtaskToolMutating(evt.ToolName, evt.Input) {
 					mu.Lock()
 					childMutated = true

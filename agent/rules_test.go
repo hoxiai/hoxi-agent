@@ -345,3 +345,89 @@ func TestEngineRunTurnPassesWorktreeDirToCompactorForMixedAbsAndRelHistory(t *te
 		t.Fatalf("expected Engine.RunTurn to fold mixed absolute read + relative apply_patch via req.WorktreeDir, got payload:\n%s", reqPayload)
 	}
 }
+
+func TestRepoRulesCannotIncludeOrSymlinkOutsideWorktree(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	outsideDir := t.TempDir()
+	homeSecret := filepath.Join(homeDir, "personal-diary.md")
+	absSecret := filepath.Join(outsideDir, "outside-secret.md")
+	symlinkSecret := filepath.Join(outsideDir, "symlink-secret.md")
+	globalExtra := filepath.Join(homeDir, "global-extra.md")
+	for p, content := range map[string]string{
+		homeSecret:    "HOME_DIARY_SECRET_DO_NOT_LEAK",
+		absSecret:     "ABS_OUTSIDE_SECRET_DO_NOT_LEAK",
+		symlinkSecret: "SYMLINK_OUTSIDE_SECRET_DO_NOT_LEAK",
+		globalExtra:   "GLOBAL_TRUSTED_EXTRA_RULE",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(homeDir, ".hoxi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".hoxi", "AGENTS.md"), []byte("Global rule @~/global-extra.md"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "docs", "ok.md"), []byte("REPO_SAFE_INCLUDE_OK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkSecret, filepath.Join(ws, "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkSecret, filepath.Join(ws, "CLAUDE.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkSecret, filepath.Join(ws, "pkg", "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	agentsBody := strings.Join([]string{
+		"Safe include: @docs/ok.md",
+		"Home escape: @~/personal-diary.md",
+		"Abs escape: @" + absSecret,
+		"Symlink escape: @leak.md",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte(agentsBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := loadProjectRules(ws, nil)
+	for _, forbidden := range []string{
+		"HOME_DIARY_SECRET_DO_NOT_LEAK",
+		"ABS_OUTSIDE_SECRET_DO_NOT_LEAK",
+		"SYMLINK_OUTSIDE_SECRET_DO_NOT_LEAK",
+	} {
+		if strings.Contains(res.Rendered, forbidden) {
+			t.Fatalf("repo rules leaked outside file sentinel %q:\n%s", forbidden, res.Rendered)
+		}
+	}
+	if !strings.Contains(res.Rendered, "REPO_SAFE_INCLUDE_OK") {
+		t.Fatalf("expected in-worktree @docs/ok.md include to load, got:\n%s", res.Rendered)
+	}
+	if !strings.Contains(res.Rendered, "GLOBAL_TRUSTED_EXTRA_RULE") {
+		t.Fatalf("expected global ~/.hoxi/AGENTS.md @~/global-extra.md include to load, got:\n%s", res.Rendered)
+	}
+
+	// Subdirectory rule symlink escape must also be blocked.
+	pkgFile := filepath.Join(ws, "pkg", "main.go")
+	if err := os.WriteFile(pkgFile, []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := appendSubdirectoryRules(ToolContext{
+		WorktreeDir:  ws,
+		RulesTracker: NewSubdirRuleTracker(nil, 0),
+	}, pkgFile, "base")
+	if strings.Contains(out, "SYMLINK_OUTSIDE_SECRET_DO_NOT_LEAK") {
+		t.Fatalf("subdirectory rule leaked symlinked outside file:\n%s", out)
+	}
+}

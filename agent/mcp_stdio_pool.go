@@ -307,6 +307,7 @@ func (s *stdioMCPSession) ensureReady(ctx context.Context) error {
 	}
 
 	cmd := subproc.Command(s.srv.Command[0], s.srv.Command[1:]...)
+	subproc.SetProcessGroup(cmd)
 	if s.worktreeDir != "" {
 		cmd.Dir = s.worktreeDir
 	}
@@ -519,7 +520,7 @@ func (s *stdioMCPSession) close() {
 			_ = stdin.Close()
 		}
 		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			_ = subproc.KillProcessGroup(cmd)
 		}
 	})
 }

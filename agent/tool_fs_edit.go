@@ -355,6 +355,15 @@ func writeAtomicFile(target string, data []byte) error {
 }
 
 func writeAtomicFileMode(target string, data []byte, explicitMode os.FileMode) error {
+	// If target is an existing in-workspace symlink (already vetted by
+	// resolveWorkspacePath), write atomically to its resolved real target so
+	// os.Rename updates the target file instead of replacing the symlink with
+	// a detached copy.
+	if lst, lErr := os.Lstat(target); lErr == nil && lst.Mode()&os.ModeSymlink != 0 {
+		if real, rErr := filepath.EvalSymlinks(target); rErr == nil && real != "" {
+			target = real
+		}
+	}
 	mode := explicitMode.Perm()
 	if mode == 0 {
 		if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
@@ -629,7 +638,8 @@ func editMismatchHint(srcLines, oldLines []string) string {
 	for i := from; i < to; i++ {
 		line := srcLines[i]
 		if len(line) > maxPreviewCols {
-			line = line[:maxPreviewCols] + "…"
+			trimmed, _ := truncateUTF8Safe(line, maxPreviewCols)
+			line = trimmed + "…"
 		}
 		entry := fmt.Sprintf("%d: %s\n", i+1, line)
 		if b.Len()+len(entry) > maxHintBytes {

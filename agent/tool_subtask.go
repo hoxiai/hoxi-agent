@@ -64,7 +64,7 @@ func (t *subtaskTool) Execute(ctx context.Context, tc ToolContext, input json.Ra
 	if subType == "" {
 		subType = strings.TrimSpace(args.Agent)
 	}
-	if subType == "" {
+	if subType == "" && !tc.OrchestratorOnly {
 		subType = "explore"
 	}
 	desc := strings.TrimSpace(args.Description)
@@ -73,7 +73,11 @@ func (t *subtaskTool) Execute(ctx context.Context, tc ToolContext, input json.Ra
 		return ToolOutput{Title: "task", IsError: true}, fmt.Errorf("prompt is required")
 	}
 	if desc == "" {
-		desc = subType + " subtask"
+		label := subType
+		if label == "" {
+			label = "executor"
+		}
+		desc = label + " subtask"
 	}
 	if tc.SubtaskDepth > 0 || tc.RunSubtask == nil {
 		return ToolOutput{Title: desc, IsError: true}, fmt.Errorf("nested subagent tasks are disabled")

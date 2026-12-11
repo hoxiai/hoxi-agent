@@ -185,16 +185,7 @@ func (t *bashTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			return promotedToolOutputWithReason(cmdStr, promotedErr.Status, promotedErr.Reason), nil
 		}
 		if err != nil || code != 0 {
-			var meta map[string]any
-			if code != 0 {
-				meta = map[string]any{"exitCode": code}
-			}
-			return ToolOutput{
-				Title:    cmdStr,
-				Output:   fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
-				IsError:  true,
-				Metadata: meta,
-			}, fmt.Errorf("exit code %d", code)
+			return formatBashRunnerError(cmdStr, out, code, err)
 		}
 		return ToolOutput{Title: cmdStr, Output: out}, nil
 	}
@@ -205,21 +196,44 @@ func (t *bashTool) Execute(ctx context.Context, tc ToolContext, input json.RawMe
 			return promotedToolOutputWithReason(cmdStr, promotedErr.Status, promotedErr.Reason), nil
 		}
 		if err != nil || code != 0 {
-			var meta map[string]any
-			if code != 0 {
-				meta = map[string]any{"exitCode": code}
-			}
-			return ToolOutput{
-				Title:    cmdStr,
-				Output:   fmt.Sprintf("%s\n(exit code %d)", strings.TrimSpace(out), code),
-				IsError:  true,
-				Metadata: meta,
-			}, fmt.Errorf("exit code %d", code)
+			return formatBashRunnerError(cmdStr, out, code, err)
 		}
 		return ToolOutput{Title: cmdStr, Output: out}, nil
 	}
 
 	return runDirectForegroundBash(runCtx, tc, cmdStr, capture)
+}
+
+func formatBashRunnerError(cmdStr, out string, code int, err error) (ToolOutput, error) {
+	var meta map[string]any
+	if code != 0 {
+		meta = map[string]any{"exitCode": code}
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" && err != nil {
+		trimmed = strings.TrimSpace(err.Error())
+	}
+	retErr := err
+	if code != 0 {
+		if retErr == nil || strings.HasPrefix(retErr.Error(), "exit status ") {
+			retErr = fmt.Errorf("exit code %d", code)
+		}
+		return ToolOutput{
+			Title:    cmdStr,
+			Output:   fmt.Sprintf("%s\n(exit code %d)", trimmed, code),
+			IsError:  true,
+			Metadata: meta,
+		}, retErr
+	}
+	if retErr == nil {
+		retErr = fmt.Errorf("command failed")
+	}
+	return ToolOutput{
+		Title:    cmdStr,
+		Output:   trimmed,
+		IsError:  true,
+		Metadata: meta,
+	}, retErr
 }
 
 func resolveBashTimeout(timeoutMs int) time.Duration {

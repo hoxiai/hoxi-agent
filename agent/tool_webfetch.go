@@ -20,7 +20,13 @@ const (
 )
 
 var (
-	reStripBlocks = regexp.MustCompile(`(?is)<(script|style|noscript|svg|iframe)[^>]*>.*?</(script|style|noscript|svg|iframe)>`)
+	reStripBlockTags = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`),
+		regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`),
+		regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript>`),
+		regexp.MustCompile(`(?is)<svg\b[^>]*/>|<svg\b[^>]*>.*?</svg>`),
+		regexp.MustCompile(`(?is)<iframe\b[^>]*/>|<iframe\b[^>]*>.*?</iframe>`),
+	}
 	reHeadingTag  = regexp.MustCompile(`(?is)<h([1-6])[^>]*>(.*?)</h[1-6]>`)
 	reLinkTag     = regexp.MustCompile(`(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
 	reListItemTag = regexp.MustCompile(`(?is)<li[^>]*>(.*?)</li>`)
@@ -263,7 +269,10 @@ func newSSRFSafeHTTPClient(timeout time.Duration, allowLoopback bool) *http.Clie
 }
 
 func htmlToReadable(src string, markdown bool) string {
-	s := reStripBlocks.ReplaceAllString(src, "")
+	s := src
+	for _, re := range reStripBlockTags {
+		s = re.ReplaceAllString(s, "")
+	}
 	if markdown {
 		s = reHeadingTag.ReplaceAllStringFunc(s, func(m string) string {
 			sub := reHeadingTag.FindStringSubmatch(m)

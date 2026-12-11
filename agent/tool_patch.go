@@ -281,7 +281,7 @@ func (p *preparedPatch) execute(ctx context.Context, tc ToolContext) (ToolOutput
 					return ToolOutput{Title: op.path, IsError: true}, fmt.Errorf("%s: %w", op.path, err)
 				}
 			}
-			if dstAbs != srcAbs {
+			if dstAbs != srcAbs && !isCaseOnlyPatchRename(p.files[srcAbs], p.files[dstAbs]) {
 				if st, err := p.files[dstAbs].stat(); err == nil && !st.Mode().IsRegular() {
 					return ToolOutput{Title: op.moveTo, IsError: true}, fmt.Errorf("move destination %s is not a regular file", op.moveTo)
 				} else if err != nil && !os.IsNotExist(err) {
@@ -366,8 +366,15 @@ func (p *preparedPatch) execute(ctx context.Context, tc ToolContext) (ToolOutput
 			summaryLines = append(summaryLines, "D "+m.op.path)
 			fileMeta = append(fileMeta, buildPatchFileMetaEntry(tc.WorktreeDir, m))
 		case patchOpAdd, patchOpUpdate:
-			if err := p.files[m.absTarget].write(m.newContent, m.fileMode); err != nil {
-				return failed(i, err)
+			caseOnlyRename := m.absTarget != m.absSource && isCaseOnlyPatchRename(p.files[m.absSource], p.files[m.absTarget])
+			if caseOnlyRename {
+				if err := replaceCaseOnlyPatchRename(p.files[m.absSource], p.files[m.absTarget], m.newContent, m.fileMode); err != nil {
+					return failed(i, err)
+				}
+			} else {
+				if err := p.files[m.absTarget].write(m.newContent, m.fileMode); err != nil {
+					return failed(i, err)
+				}
 			}
 			if m.op.kind == patchOpAdd {
 				tc.FileRevisions.RecordBytes(m.absTarget, m.newContent)
@@ -375,13 +382,15 @@ func (p *preparedPatch) execute(ctx context.Context, tc ToolContext) (ToolOutput
 				tc.FileRevisions.RecordTargetedMove(m.absSource, m.absTarget, m.oldContent, m.newContent)
 			}
 			if m.absTarget != m.absSource {
-				if err := p.files[m.absSource].remove(); err != nil {
-					mutatedPaths = append(mutatedPaths, m.absTarget)
-					summaryLines = append(summaryLines, "W "+m.op.moveTo+" (source removal failed)")
-					fileMeta = append(fileMeta, map[string]any{"filePath": m.absTarget, "type": "update", "relativePath": workspaceRelativeSlash(tc.WorktreeDir, m.absTarget)})
-					return failed(i, err)
+				if !caseOnlyRename {
+					if err := p.files[m.absSource].remove(); err != nil {
+						mutatedPaths = append(mutatedPaths, m.absTarget)
+						summaryLines = append(summaryLines, "W "+m.op.moveTo+" (source removal failed)")
+						fileMeta = append(fileMeta, map[string]any{"filePath": m.absTarget, "type": "update", "relativePath": workspaceRelativeSlash(tc.WorktreeDir, m.absTarget)})
+						return failed(i, err)
+					}
+					tc.FileRevisions.Forget(m.absSource)
 				}
-				tc.FileRevisions.Forget(m.absSource)
 				mutatedPaths = append(mutatedPaths, m.absSource)
 				summaryLines = append(summaryLines, "R "+m.op.path+" -> "+m.op.moveTo)
 			} else if m.op.kind == patchOpAdd {

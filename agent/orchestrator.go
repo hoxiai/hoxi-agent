@@ -138,7 +138,8 @@ func (t *executorReceiptTracker) RecordToolEvent(evt EngineEvent) {
 			return
 		}
 		if len(cmd) > 160 {
-			cmd = cmd[:157] + "..."
+			trimmed, _ := truncateUTF8Safe(cmd, 157)
+			cmd = trimmed + "..."
 		}
 		if len(t.commands) >= 12 {
 			t.commands = append(t.commands[1:], executorCommandRecord{

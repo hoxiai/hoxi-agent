@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -24,6 +26,7 @@ import (
 const (
 	mcpCallTimeout            = 45 * time.Second
 	mcpDefaultProtocolVersion = "2025-03-26"
+	maxRemoteMCPSessions      = 64
 )
 
 var (
@@ -38,6 +41,7 @@ type remoteMCPSessionState struct {
 	initialized     bool
 	sessionID       string
 	protocolVersion string
+	lastUsed        time.Time
 }
 
 // SetMCPHTTPTransportForTest overrides the HTTP RoundTripper used by remote MCP calls in tests
@@ -424,10 +428,27 @@ func remoteMCPSessionKey(srv mcpServerSpec) string {
 func getOrCreateRemoteMCPSession(key string) *remoteMCPSessionState {
 	remoteMCPSessMu.Lock()
 	defer remoteMCPSessMu.Unlock()
+	now := time.Now()
 	st := remoteMCPSessMap[key]
 	if st == nil {
-		st = &remoteMCPSessionState{}
+		for len(remoteMCPSessMap) >= maxRemoteMCPSessions {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range remoteMCPSessMap {
+				if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastUsed
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(remoteMCPSessMap, oldestKey)
+		}
+		st = &remoteMCPSessionState{lastUsed: now}
 		remoteMCPSessMap[key] = st
+	} else {
+		st.lastUsed = now
 	}
 	return st
 }
@@ -602,30 +623,21 @@ func sendRemoteMCPRaw(
 		return nil, resp.StatusCode, resp.Header, nil
 	}
 
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		res, sseErr := readRemoteMCPSSE(io.LimitReader(resp.Body, 2<<20))
+		if sseErr != nil {
+			return nil, resp.StatusCode, resp.Header, sseErr
+		}
+		return res, resp.StatusCode, resp.Header, nil
+	}
+
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return nil, resp.StatusCode, resp.Header, err
 	}
 	if len(bytes.TrimSpace(rawBody)) == 0 {
 		return json.RawMessage(`{}`), resp.StatusCode, resp.Header, nil
-	}
-
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "text/event-stream") {
-		for _, line := range strings.Split(string(rawBody), "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			var env jsonRPCEnvelope
-			if json.Unmarshal([]byte(data), &env) == nil && (len(env.Result) > 0 || env.Error != nil) {
-				if env.Error != nil {
-					return nil, resp.StatusCode, resp.Header, fmt.Errorf("MCP error %d: %s", env.Error.Code, env.Error.Message)
-				}
-				return env.Result, resp.StatusCode, resp.Header, nil
-			}
-		}
 	}
 
 	var env jsonRPCEnvelope
@@ -636,6 +648,58 @@ func sendRemoteMCPRaw(
 		return nil, resp.StatusCode, resp.Header, fmt.Errorf("MCP error %d: %s", env.Error.Code, env.Error.Message)
 	}
 	return env.Result, resp.StatusCode, resp.Header, nil
+}
+
+// readRemoteMCPSSE streams SSE frames incrementally per WHATWG SSE spec,
+// joining multi-line `data:` blocks within each event and returning as soon as
+// a JSON-RPC result or error envelope arrives without waiting for server EOF.
+func readRemoteMCPSSE(r io.Reader) (json.RawMessage, error) {
+	br := bufio.NewReaderSize(r, 16*1024)
+	var dataLines []string
+	tryFlush := func() (json.RawMessage, bool, error) {
+		if len(dataLines) == 0 {
+			return nil, false, nil
+		}
+		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if payload == "" || payload == "[DONE]" {
+			return nil, false, nil
+		}
+		var env jsonRPCEnvelope
+		if json.Unmarshal([]byte(payload), &env) == nil && (len(env.Result) > 0 || env.Error != nil) {
+			if env.Error != nil {
+				return nil, true, fmt.Errorf("MCP error %d: %s", env.Error.Code, env.Error.Message)
+			}
+			return env.Result, true, nil
+		}
+		return nil, false, nil
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if res, done, rErr := tryFlush(); done {
+					return res, rErr
+				}
+			} else if strings.HasPrefix(trimmed, "data:") {
+				val := strings.TrimPrefix(trimmed, "data:")
+				if strings.HasPrefix(val, " ") {
+					val = val[1:]
+				}
+				dataLines = append(dataLines, val)
+			}
+		}
+		if err != nil {
+			if res, done, rErr := tryFlush(); done {
+				return res, rErr
+			}
+			if errors.Is(err, io.EOF) {
+				return json.RawMessage(`{}`), nil
+			}
+			return nil, err
+		}
+	}
 }
 
 func invokeStdioMCP(ctx context.Context, worktreeDir string, srv mcpServerSpec, method string, params map[string]any) (json.RawMessage, error) {

@@ -95,6 +95,7 @@ const (
 func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr string, capture io.Writer) (ToolOutput, error) {
 	shell, shellArgs := defaultShellCommand(cmdStr)
 	cmd := subproc.Command(shell, shellArgs...)
+	subproc.SetProcessGroup(cmd)
 	cmd.Dir = tc.WorktreeDir
 
 	outR, outW, err := os.Pipe()
@@ -347,11 +348,11 @@ func runDirectForegroundBash(runCtx context.Context, tc ToolContext, cmdStr stri
 			}
 			stateMu.Unlock()
 			if canCancel && cmd.Process != nil {
-				_ = cmd.Process.Signal(os.Interrupt)
+				_ = subproc.SignalProcessGroup(cmd, os.Interrupt)
 				select {
 				case <-settledDone:
 				case <-time.After(200 * time.Millisecond):
-					_ = cmd.Process.Kill()
+					_ = subproc.KillProcessGroup(cmd)
 					_ = outR.Close()
 				}
 			}

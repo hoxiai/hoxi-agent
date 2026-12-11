@@ -198,6 +198,7 @@ func (s *fallbackSessionBgStore) Start(ctx context.Context, dir, command string)
 
 	shell, shellArgs := defaultShellCommand(command)
 	cmd := subproc.Command(shell, shellArgs...)
+	subproc.SetProcessGroup(cmd)
 	cmd.Dir = dir
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -473,13 +474,13 @@ func (j *fallbackBgJob) stop() {
 	if !running || j.cmd == nil || j.cmd.Process == nil {
 		return
 	}
-	_ = j.cmd.Process.Signal(os.Interrupt)
+	_ = subproc.SignalProcessGroup(j.cmd, os.Interrupt)
 	select {
 	case <-j.settledDone:
 		return
 	case <-time.After(200 * time.Millisecond):
 	}
-	_ = j.cmd.Process.Kill()
+	_ = subproc.KillProcessGroup(j.cmd)
 	j.closePipe()
 	select {
 	case <-j.settledDone:

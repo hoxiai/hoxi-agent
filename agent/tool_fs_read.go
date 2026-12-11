@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,8 +18,9 @@ import (
 )
 
 const (
-	maxReadMediaBytes  = 10 * 1024 * 1024
-	maxReadOutputBytes = maxToolOutputBytes - 512
+	maxReadMediaBytes    = 10 * 1024 * 1024
+	maxReadFullTextBytes = 16 * 1024 * 1024
+	maxReadOutputBytes   = maxToolOutputBytes - 512
 )
 
 type readTool struct{}
@@ -147,6 +150,9 @@ func (t *readTool) Execute(_ context.Context, tc ToolContext, input json.RawMess
 			}},
 		}, nil
 	}
+	if info.Size() > maxReadFullTextBytes {
+		return streamReadLargeTextFile(tc, realTarget, p, info.Size(), args.Offset, args.Limit)
+	}
 	raw, err := os.ReadFile(realTarget)
 	if err != nil {
 		return ToolOutput{Title: p, IsError: true}, err
@@ -206,6 +212,81 @@ func (t *readTool) Execute(_ context.Context, tc ToolContext, input json.RawMess
 	deliveredComplete := !anyLineTruncated && len(ensureValidUTF8(body)) <= maxToolOutputBytes
 	tc.FileRevisions.RecordReadLines(realTarget, raw, start, actualEnd, len(allLines), deliveredComplete)
 	return ToolOutput{Title: p, Output: outText}, nil
+}
+
+// streamReadLargeTextFile reads only the requested line slice from files larger
+// than maxReadFullTextBytes in O(1) memory, avoiding multi-GB allocations when
+// inspecting large logs, SQL dumps, or JSONL datasets.
+func streamReadLargeTextFile(tc ToolContext, realTarget, displayPath string, fileSize int64, offset, limit int) (ToolOutput, error) {
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return ToolOutput{Title: displayPath, IsError: true}, err
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	if probe, pErr := br.Peek(4096); (pErr == nil || errors.Is(pErr, io.EOF)) && bytes.IndexByte(probe, 0) >= 0 {
+		return ToolOutput{Title: displayPath, Output: fmt.Sprintf("binary file (%d bytes)", fileSize)}, nil
+	}
+
+	start := max(1, offset)
+	if limit <= 0 {
+		limit = defaultReadLineLimit
+	}
+	end := start + limit - 1
+	var b strings.Builder
+	actualEnd := start - 1
+	stoppedByBytes := false
+	reachedEOF := false
+	lineNo := 0
+
+	for {
+		line, rErr := br.ReadString('\n')
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return ToolOutput{Title: displayPath, IsError: true}, rErr
+		}
+		if len(line) == 0 && errors.Is(rErr, io.EOF) {
+			reachedEOF = true
+			break
+		}
+		lineNo++
+		if lineNo >= start {
+			cleaned := strings.TrimRight(line, "\r\n")
+			formatted, _ := formatReadLine(lineNo, cleaned)
+			if lineNo > start && b.Len()+len(formatted) > maxReadOutputBytes {
+				stoppedByBytes = true
+				break
+			}
+			b.WriteString(formatted)
+			actualEnd = lineNo
+			if lineNo >= end {
+				if errors.Is(rErr, io.EOF) {
+					reachedEOF = true
+				}
+				break
+			}
+		}
+		if errors.Is(rErr, io.EOF) {
+			reachedEOF = true
+			break
+		}
+	}
+
+	if actualEnd < start {
+		return ToolOutput{
+			Title:  displayPath,
+			Output: fmt.Sprintf("(file has %d lines; offset %d is past EOF)", lineNo, start),
+		}, nil
+	}
+	if !reachedEOF {
+		if stoppedByBytes {
+			fmt.Fprintf(&b, "\n(large file: %d bytes; showing lines %d-%d truncated at byte cap — pass offset=%d to continue, or search with grep)", fileSize, start, actualEnd, actualEnd+1)
+		} else {
+			fmt.Fprintf(&b, "\n(large file: %d bytes; showing lines %d-%d — pass offset=%d to continue, or search with grep)", fileSize, start, actualEnd, actualEnd+1)
+		}
+	}
+	outText := appendSubdirectoryRules(tc, realTarget, b.String())
+	return ToolOutput{Title: displayPath, Output: outText}, nil
 }
 
 type globTool struct{}

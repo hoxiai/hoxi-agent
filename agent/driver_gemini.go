@@ -362,8 +362,10 @@ func (d *geminiDriver) ParseSSE(ctx context.Context, body io.Reader, emit func(S
 				} else {
 					if sig != "" {
 						emit(StreamEvent{Kind: EventSignatureDelta, BlockIndex: thoughtBlockIdx, Delta: sig})
-					}
-					if thoughtOpen && (sig != "" || txt != "") {
+						emit(StreamEvent{Kind: EventThinkingEnd, BlockIndex: thoughtBlockIdx})
+						thoughtBlockIdx++
+						thoughtOpen = false
+					} else if thoughtOpen && txt != "" {
 						emit(StreamEvent{Kind: EventThinkingEnd, BlockIndex: thoughtBlockIdx})
 						thoughtBlockIdx++
 						thoughtOpen = false

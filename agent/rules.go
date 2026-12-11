@@ -194,9 +194,11 @@ func truncateUTF8Safe(s string, maxBytes int) (string, bool) {
 }
 
 type ruleCandidate struct {
-	label   string
-	absPath string
-	scope   string // "global", "ancestor", "project", "instructions", "include"
+	label        string
+	absPath      string
+	scope        string // "global", "ancestor", "project", "instructions", "include"
+	rootBound    string // real-path boundary for non-global @file includes
+	allowOutside bool   // true only for trusted global user rules
 }
 
 // loadProjectRules resolves rules in deterministic precedence order:
@@ -220,23 +222,28 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 	var candidates []ruleCandidate
 	seenKey := make(map[string]bool)
 
-	addCandidate := func(absPath, label, scope string) {
+	addCandidate := func(absPath, label, scope, rootBound string, allowOutside bool) {
 		key := canonicalRuleKey(absPath)
 		if key == "" || seenKey[key] {
+			return
+		}
+		if !allowOutside && rootBound != "" && !isRealPathWithin(rootBound, absPath) {
 			return
 		}
 		st, err := os.Stat(key)
 		if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 			return
 		}
-		if isSensitiveRuleTarget(key) {
+		if isSensitiveRuleTarget(absPath) || isSensitiveRuleTarget(key) {
 			return
 		}
 		seenKey[key] = true
 		candidates = append(candidates, ruleCandidate{
-			label:   label,
-			absPath: key,
-			scope:   scope,
+			label:        label,
+			absPath:      key,
+			scope:        scope,
+			rootBound:    rootBound,
+			allowOutside: allowOutside,
 		})
 	}
 
@@ -251,7 +258,7 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 			{filepath.Join(".claude", "CLAUDE.md"), "~/.claude/CLAUDE.md"},
 		}
 		for _, gp := range globalPaths {
-			addCandidate(filepath.Join(home, gp.rel), gp.label, "global")
+			addCandidate(filepath.Join(home, gp.rel), gp.label, "global", "", true)
 		}
 	}
 
@@ -275,7 +282,7 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 						lbl = filepath.ToSlash(filepath.Join(filepath.Base(dir), name))
 					}
 				}
-				addCandidate(full, lbl, scope)
+				addCandidate(full, lbl, scope, dir, false)
 			}
 		}
 	}
@@ -284,7 +291,11 @@ func loadProjectRulesWithBudget(worktreeDir string, cfgDoc map[string]any, budge
 	for _, pat := range extractConfigInstructions(cfgDoc) {
 		for _, resolved := range expandInstructionPattern(cleanWT, pat) {
 			lbl := displayRuleLabel(cleanWT, resolved)
-			addCandidate(resolved, lbl, "instructions")
+			instBound := cleanWT
+			if cleanWT == "" || !isRealPathWithin(cleanWT, resolved) {
+				instBound = filepath.Dir(resolved)
+			}
+			addCandidate(resolved, lbl, "instructions", instBound, false)
 		}
 	}
 
@@ -580,12 +591,19 @@ func expandRuleIncludes(worktreeDir string, base []ruleCandidate, seenKey map[st
 				continue
 			}
 			ref := strings.TrimSpace(m[1])
-			resolved := resolveAtFileInclude(worktreeDir, filepath.Dir(c.absPath), ref)
+			bound := c.rootBound
+			if bound == "" {
+				bound = worktreeDir
+			}
+			resolved := resolveAtFileInclude(worktreeDir, filepath.Dir(c.absPath), bound, ref, c.allowOutside)
 			if resolved == "" || isSensitiveRuleTarget(resolved) {
 				continue
 			}
 			key := canonicalRuleKey(resolved)
-			if key == "" || seenKey[key] {
+			if key == "" || seenKey[key] || isSensitiveRuleTarget(key) {
+				continue
+			}
+			if !c.allowOutside && bound != "" && !isRealPathWithin(bound, key) {
 				continue
 			}
 			st, sErr := os.Stat(key)
@@ -594,9 +612,11 @@ func expandRuleIncludes(worktreeDir string, base []ruleCandidate, seenKey map[st
 			}
 			seenKey[key] = true
 			visit(ruleCandidate{
-				label:   displayRuleLabel(worktreeDir, key),
-				absPath: key,
-				scope:   "include",
+				label:        displayRuleLabel(worktreeDir, key),
+				absPath:      key,
+				scope:        "include",
+				rootBound:    bound,
+				allowOutside: c.allowOutside,
 			}, depth+1)
 		}
 	}
@@ -606,8 +626,11 @@ func expandRuleIncludes(worktreeDir string, base []ruleCandidate, seenKey map[st
 	return out
 }
 
-func resolveAtFileInclude(worktreeDir, baseDir, ref string) string {
+func resolveAtFileInclude(worktreeDir, baseDir, rootBound, ref string, allowOutside bool) string {
 	if strings.HasPrefix(ref, "~/") {
+		if !allowOutside {
+			return ""
+		}
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			cand := filepath.Join(home, filepath.FromSlash(ref[2:]))
 			if st, sErr := os.Stat(cand); sErr == nil && st.Mode().IsRegular() {
@@ -617,14 +640,22 @@ func resolveAtFileInclude(worktreeDir, baseDir, ref string) string {
 		return ""
 	}
 	if filepath.IsAbs(ref) {
-		return ref
+		if !allowOutside {
+			if rootBound == "" || !isRealPathWithin(rootBound, ref) {
+				return ""
+			}
+		}
+		if st, err := os.Stat(ref); err == nil && st.Mode().IsRegular() {
+			return ref
+		}
+		return ""
 	}
 	for _, root := range []string{baseDir, worktreeDir} {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
 		cand := filepath.Join(root, filepath.FromSlash(ref))
-		if worktreeDir != "" && !isRealPathWithin(worktreeDir, cand) && !isLexicalPathWithin(baseDir, cand) {
+		if !allowOutside && rootBound != "" && !isRealPathWithin(rootBound, cand) {
 			continue
 		}
 		if st, err := os.Stat(cand); err == nil && st.Mode().IsRegular() {
@@ -689,8 +720,11 @@ func appendSubdirectoryRules(tc ToolContext, targetFilePath, baseOutput string) 
 	for _, dir := range relDirs {
 		for _, name := range subdirRuleFilenames {
 			cand := filepath.Join(dir, filepath.FromSlash(name))
+			if !isRealPathWithin(wtClean, cand) {
+				continue
+			}
 			key := canonicalRuleKey(cand)
-			if key == "" {
+			if key == "" || isSensitiveRuleTarget(key) {
 				continue
 			}
 			st, err := os.Stat(key)

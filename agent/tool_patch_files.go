@@ -288,3 +288,80 @@ func (f *patchFile) write(data []byte, mode os.FileMode) error {
 	f.initial = written
 	return nil
 }
+
+func isCaseOnlyPatchRename(src, dst *patchFile) bool {
+	if src == nil || dst == nil || src.initial == nil || dst.initial == nil {
+		return false
+	}
+	if src.name == dst.name || !strings.EqualFold(src.name, dst.name) {
+		return false
+	}
+	return filepath.Dir(src.canonical) == filepath.Dir(dst.canonical) && os.SameFile(src.initial, dst.initial)
+}
+
+// replaceCaseOnlyPatchRename atomically updates and changes filename case on
+// case-insensitive filesystems (macOS APFS, Windows NTFS) via a temporary
+// backup name, avoiding in-place overwrite + bogus source removal failures.
+func replaceCaseOnlyPatchRename(src, dst *patchFile, data []byte, mode os.FileMode) error {
+	p, err := src.parent(false)
+	if err != nil {
+		return err
+	}
+	st, err := src.check(p)
+	if err != nil {
+		return err
+	}
+	if mode == 0 {
+		mode = st.Mode().Perm()
+		if mode == 0 {
+			mode = 0644
+		}
+	}
+	tmpName := ".hoxi-edit-" + rand.Text()
+	tmp, err := p.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			_ = p.Remove(tmpName)
+		}
+	}()
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Chmod(mode.Perm())
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	written, statErr := tmp.Stat()
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if statErr != nil {
+		return statErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = src.verifyAnchor(); err != nil {
+		return err
+	}
+	if _, err = src.check(p); err != nil {
+		return err
+	}
+	bakName := ".hoxi-rename-" + rand.Text()
+	if err = p.Rename(src.name, bakName); err != nil {
+		return err
+	}
+	if err = p.Rename(tmpName, dst.name); err != nil {
+		_ = p.Rename(bakName, src.name)
+		return err
+	}
+	installed = true
+	_ = p.Remove(bakName)
+	src.initial = nil
+	dst.initial = written
+	return nil
+}

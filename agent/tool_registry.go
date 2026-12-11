@@ -157,7 +157,7 @@ func (r *BuiltinToolRegistry) Execute(
 		msg := fmt.Sprintf("tool %s is routed to the Executor in Orchestrator mode; delegate edits and shell commands via task(subagent_type=\"executor\", ...)", call.Name)
 		return ToolOutput{Title: call.Name, Output: msg, IsError: true}, fmt.Errorf("%s", msg)
 	}
-	if tc.SubtaskDepth > 0 && (call.Name == "task" || call.Name == "question" || call.Name == "plan_consent" || call.Name == "todowrite" || call.Name == "goal_report" || call.Name == "hoxi_schedule") {
+	if tc.SubtaskDepth > 0 && (call.Name == "task" || call.Name == "question" || call.Name == "plan_consent" || call.Name == "todowrite" || call.Name == "todoread" || call.Name == "skill" || call.Name == "goal_report" || call.Name == "hoxi_schedule") {
 		return ToolOutput{Title: call.Name, Output: fmt.Sprintf("tool %s is disabled inside subagents", call.Name), IsError: true}, fmt.Errorf("tool %s is disabled inside subagents", call.Name)
 	}
 	var patch *preparedPatch
