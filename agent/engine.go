@@ -39,6 +39,7 @@ type TurnRequest struct {
 	Effort                  string
 	GoalActive              bool
 	FastMode                bool
+	CodeIndexLSP            bool
 	Orchestrator            *OrchestratorConfig
 	yieldOnParentSteer      SteerSource
 	System                  string
@@ -190,8 +191,8 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	}
 
 	maxSteps, autoScaledSteps := resolveEffectiveMaxSteps(req.MaxSteps, effectiveMode, req.SubtaskDepth, cfgDoc)
-	systemPrompt, rulesLoad := e.assembleSystemPrompt(req, callerSystem, drv.SystemPromptPatch(), effectiveMode, cfgDoc, target)
-	systemSuffix := strings.TrimSpace(req.SystemSuffix)
+	systemPrompt, dynamicSystemTail, rulesLoad := e.assembleSystemPromptParts(req, callerSystem, drv.SystemPromptPatch(), effectiveMode, cfgDoc, target)
+	systemSuffix := appendSystemPromptSuffix(dynamicSystemTail, req.SystemSuffix)
 	var rulesTracker *SubdirRuleTracker
 	if !e.customSystemPrompt && !req.RawSystemPrompt {
 		rulesTracker = NewSubdirRuleTracker(rulesLoad.LoadedFiles, DefaultSubdirRuleBudgetBytes)
@@ -215,6 +216,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		catalog.preserveWarmTools(priorSnap, e.now(), cfgDoc)
 	}
 	catalog.omitGoal = !req.GoalActive
+	catalog.codeIndexLSP = req.CodeIndexLSP
 	catalog.omitSkill = !strings.Contains(callerSystem, "<available_skills>") && !strings.Contains(callerSystem, nativeOnDemandSkillsCue)
 	catalog.configureTaskPolicy(origMode, agentMap, cfgDoc)
 	if isOrchestratorActive(req) {
@@ -308,7 +310,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	steerState := steerTurnState{
 		req: &req, execReq: &execReq, origMode: &origMode, effectiveMode: &effectiveMode,
 		callerSystem: &callerSystem, target: &target, drv: &drv, systemPrompt: &systemPrompt,
-		toolSpecs: &toolSpecs, compactLimit: &compactLimit, contextThresholds: &contextThresholds,
+		systemSuffix: &systemSuffix, toolSpecs: &toolSpecs, compactLimit: &compactLimit, contextThresholds: &contextThresholds,
 		effectiveEffort: &effectiveEffort, effectiveFast: &effectiveFast, maxSteps: &maxSteps,
 		msgs: &msgs, catalog: &catalog, tokenTracker: tokenTracker,
 		localCodexTurnState: &localCodexTurnState,

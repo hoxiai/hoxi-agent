@@ -210,6 +210,18 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 		if prunedChanged {
 			in.tokenTracker.RebaseAfterPrune(prePruneMsgs, state.msgs, in.fullSystem, in.toolSpecs)
 		}
+	} else if e.defaultCompact {
+		// Warm-cache deferral skips text tool-result pruning, but must still
+		// enforce ephemeral screenshot / generated-image hysteresis (4->2 / 6->2)
+		// so long browser/desktop loops do not pile up unbounded base64 images
+		// and diverge from cross-turn history replay pruning.
+		mediaPruned := pruneStaleToolScreenshots(sanitizeMessagesUTF8(state.msgs))
+		if messagesSliceMutated(state.msgs, mediaPruned) {
+			preserve := in.tokenTracker != nil && in.tokenTracker.preserveSignedThinking
+			state.msgs = stripPrefixInvalidatedHistoricalThinkingWithPolicy(state.msgs, mediaPruned, preserve)
+			prunedChanged = true
+			in.tokenTracker.RebaseAfterPrune(prePruneMsgs, state.msgs, in.fullSystem, in.toolSpecs)
+		}
 	}
 
 	if state.proactiveCompactions < maxProactiveCompactions &&
@@ -277,6 +289,7 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 			// If pruning was deferred expecting compaction to reclaim space and
 			// compaction failed, fall back to emergency pruning before sending.
 			if deferPrune {
+				beforeFallback := state.msgs
 				fallbackMsgs, fallbackChanged := e.applyCompactWithBudget(
 					state.msgs,
 					in.fullSystem,
@@ -287,7 +300,7 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 					in.tokenTracker,
 				)
 				if fallbackChanged {
-					in.tokenTracker.RebaseAfterPrune(prePruneMsgs, fallbackMsgs, in.fullSystem, in.toolSpecs)
+					in.tokenTracker.RebaseAfterPrune(beforeFallback, fallbackMsgs, in.fullSystem, in.toolSpecs)
 					state.msgs = fallbackMsgs
 				}
 			}

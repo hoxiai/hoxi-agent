@@ -12,29 +12,57 @@ type hoxiCodeIndexTool struct{}
 func (t *hoxiCodeIndexTool) Name() string     { return "hoxi_code_index" }
 func (t *hoxiCodeIndexTool) IsReadOnly() bool { return true }
 func (t *hoxiCodeIndexTool) Description() string {
-	return "Worktree code graph & LSP navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, or LSP definition/hover/implementations/diagnostics."
+	return hoxiCodeIndexDescription(true)
 }
 func (t *hoxiCodeIndexTool) Parameters() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"action": map[string]any{
-				"type":        "string",
-				"enum":        []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "definition", "hover", "implementations", "diagnostics", "refresh"},
-				"description": "map|context|search|inspect|callers|callees|impact|definition|hover|implementations|diagnostics|refresh",
-			},
-			"query":        map[string]any{"type": "string", "description": "Query for map/search/context"},
-			"symbol":       map[string]any{"type": "string", "description": "Symbol name"},
-			"path":         map[string]any{"type": "string", "description": "Relative file path or dir prefix"},
-			"startLine":    map[string]any{"type": "integer", "description": "1-based start line"},
-			"endLine":      map[string]any{"type": "integer", "description": "1-based end line for inspect"},
-			"column":       map[string]any{"type": "integer", "description": "Optional 1-based column for LSP"},
-			"contextLines": map[string]any{"type": "integer", "description": "Extra context lines (default 5, max 30)"},
-			"depth":        map[string]any{"type": "integer", "description": "Impact depth (default 2, max 3)"},
-			"limit":        map[string]any{"type": "integer", "description": "Max hits (default 12-16)"},
-			"refresh":      map[string]any{"type": "boolean", "description": "Refresh index first"},
+	return hoxiCodeIndexParameters(true)
+}
+
+func hoxiCodeIndexDescription(lspEnabled bool) string {
+	if lspEnabled {
+		return "Worktree code graph & LSP navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, or LSP definition/hover/implementations/diagnostics."
+	}
+	return "Worktree code graph navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, refresh."
+}
+
+func hoxiCodeIndexParameters(lspEnabled bool) map[string]any {
+	actions := []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "refresh"}
+	actionDesc := "map|context|search|inspect|callers|callees|impact|refresh"
+	if lspEnabled {
+		actions = []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "definition", "hover", "implementations", "diagnostics", "refresh"}
+		actionDesc = "map|context|search|inspect|callers|callees|impact|definition|hover|implementations|diagnostics|refresh"
+	}
+	props := map[string]any{
+		"action": map[string]any{
+			"type":        "string",
+			"enum":        actions,
+			"description": actionDesc,
 		},
-		"required": []string{"action"},
+		"query":        map[string]any{"type": "string", "description": "Query for map/search/context"},
+		"symbol":       map[string]any{"type": "string", "description": "Symbol name"},
+		"path":         map[string]any{"type": "string", "description": "Relative file path or dir prefix"},
+		"startLine":    map[string]any{"type": "integer", "description": "1-based start line"},
+		"endLine":      map[string]any{"type": "integer", "description": "1-based end line for inspect"},
+		"contextLines": map[string]any{"type": "integer", "description": "Extra context lines (default 5, max 30)"},
+		"depth":        map[string]any{"type": "integer", "description": "Impact depth (default 2, max 3)"},
+		"limit":        map[string]any{"type": "integer", "description": "Max hits (default 12-16)"},
+		"refresh":      map[string]any{"type": "boolean", "description": "Refresh index first"},
+	}
+	if lspEnabled {
+		props["column"] = map[string]any{"type": "integer", "description": "Optional 1-based column for LSP"}
+	}
+	return map[string]any{
+		"type":       "object",
+		"properties": props,
+		"required":   []string{"action"},
+	}
+}
+
+func hoxiCodeIndexToolSpec(lspEnabled bool) ToolSpec {
+	return ToolSpec{
+		Name:        "hoxi_code_index",
+		Description: hoxiCodeIndexDescription(lspEnabled),
+		Parameters:  hoxiCodeIndexParameters(lspEnabled),
 	}
 }
 

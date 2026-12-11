@@ -262,6 +262,7 @@ type steerTurnState struct {
 	target              *llm.StreamTarget
 	drv                 *ModelDriver
 	systemPrompt        *string
+	systemSuffix        *string
 	toolSpecs           *[]ToolSpec
 	compactLimit        *int
 	contextThresholds   *turnContextThresholds
@@ -417,11 +418,14 @@ func (e *Engine) applySteerConfigUpdate(st steerTurnState) {
 	}
 
 	if needRebuildPrompt {
-		rebuilt, _ := e.assembleSystemPrompt(*st.req, *st.callerSystem, (*st.drv).SystemPromptPatch(), *st.effectiveMode, st.cfgDoc, *st.target)
+		rebuilt, dynamicTail, _ := e.assembleSystemPromptParts(*st.req, *st.callerSystem, (*st.drv).SystemPromptPatch(), *st.effectiveMode, st.cfgDoc, *st.target)
 		if isOrchestratorActive(*st.req) {
 			rebuilt = appendSystemPromptSuffix(rebuilt, orchestratorProtocolGuidance)
 		}
 		*st.systemPrompt = rebuilt
+		if st.systemSuffix != nil {
+			*st.systemSuffix = appendSystemPromptSuffix(dynamicTail, st.req.SystemSuffix)
+		}
 	}
 	if needRebuildTools {
 		*st.toolSpecs = st.catalog.specs(e.registry, *st.effectiveMode, st.req.SubtaskDepth)
@@ -438,13 +442,16 @@ func (e *Engine) promoteTurnModeToBuild(st steerTurnState) {
 	if spec, ok := st.agentMap["plan"]; ok && strings.TrimSpace(spec.Prompt) != "" {
 		*st.callerSystem = strings.TrimSpace(strings.Replace(*st.callerSystem, strings.TrimSpace(spec.Prompt), "", 1))
 	}
-	rebuilt, _ := buildSystemPromptWithRulesForTarget(st.req.WorktreeDir, *st.callerSystem, effectiveDriverPromptPatch(*st.drv, *st.target, *st.callerSystem, *st.effectiveMode, st.req.SubtaskDepth), *st.effectiveMode, st.req.SubtaskDepth, st.cfgDoc, prefersApplyPatchModel(*st.target, st.cfgDoc))
+	rebuilt, dynamicTail, _ := e.assembleSystemPromptParts(*st.req, *st.callerSystem, (*st.drv).SystemPromptPatch(), *st.effectiveMode, st.cfgDoc, *st.target)
 	st.catalog.configureTaskPolicy(*st.origMode, st.agentMap, st.cfgDoc)
 	if isOrchestratorActive(*st.req) {
 		st.catalog.configureOrchestrator(true, *st.effectiveMode)
 		rebuilt = appendSystemPromptSuffix(rebuilt, orchestratorProtocolGuidance)
 	}
 	*st.systemPrompt = rebuilt
+	if st.systemSuffix != nil {
+		*st.systemSuffix = appendSystemPromptSuffix(dynamicTail, st.req.SystemSuffix)
+	}
 	buildMaxSteps, _ := resolveEffectiveMaxSteps(st.req.MaxSteps, "build", st.req.SubtaskDepth, st.cfgDoc)
 	if st.step+buildMaxSteps > *st.maxSteps {
 		*st.maxSteps = st.step + buildMaxSteps

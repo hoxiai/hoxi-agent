@@ -72,6 +72,7 @@ type hostToolCatalog struct {
 	onDemand            bool
 	omitMCP             bool
 	omitCodeIndex       bool
+	codeIndexLSP        bool
 	omitPlanConsent     bool
 	omitQuestions       bool
 	omitTask            bool
@@ -123,6 +124,9 @@ func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolS
 		}
 		if c.omitApplyPatch && spec.Name == "apply_patch" {
 			continue
+		}
+		if spec.Name == "hoxi_code_index" && !c.codeIndexLSP {
+			spec = hoxiCodeIndexToolSpec(false)
 		}
 		out = append(out, spec)
 		if spec.Name == "load_host_tool" {

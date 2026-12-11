@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"github.com/hoxiai/hoxi-agent/llm"
 )
 
 const (
@@ -81,23 +79,6 @@ const openAIReasoningCodingGuidance = `<openai_coding_guidance>
 - Keep intermediate commentary before tool calls concise and concrete; reserve thorough explanations for your final answer.
 </openai_coding_guidance>`
 
-func effectiveDriverPromptPatch(drv ModelDriver, target llm.StreamTarget, callerSystem, effectiveMode string, subtaskDepth int) string {
-	var base string
-	if drv != nil {
-		base = strings.TrimSpace(drv.SystemPromptPatch())
-	}
-	if isPackagedAppSession(callerSystem) {
-		return base
-	}
-	if subtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan") {
-		return base
-	}
-	if !isOpenAIResponsesReasoningModel(target.ModelID) {
-		return base
-	}
-	return appendSystemPromptSuffix(base, openAIReasoningCodingGuidance)
-}
-
 const planModeConsentGuidance = `<plan_mode_protocol>
 - Session is currently in read-only Plan mode: inspect code, callers, and blast radius thoroughly using read-only tools before proposing changes.
 - When the user's request involves concrete code or workspace modifications, present your proposed plan via the plan_consent tool (with title, summary, ordered steps, candidate files, and risks) so the user can either click 'Approve & Build' to unlock Build mode immediately in this turn or request revisions.
@@ -167,10 +148,22 @@ func buildSystemPromptWithRules(worktreeDir, callerSystem, driverPatch, effectiv
 }
 
 func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) (string, RulesLoadResult) {
+	staticPart, dynamicTail, rulesRes := buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode, subtaskDepth, cfgDoc, preferApplyPatch)
+	return appendSystemPromptSuffix(staticPart, dynamicTail), rulesRes
+}
+
+// buildSystemPromptPartsWithRulesForTarget splits the assembled system prompt
+// into its stable cacheable prefix (caller static rules, driver patch, native
+// guidelines, environment, and project_instructions) and its semi-dynamic tail
+// (<project_memory>, skill catalogs, and Plan-mode consent guidance). Drivers
+// with explicit block-level cache breakpoints (Anthropic) place the static part
+// in system[0] with cache_control and the semi-dynamic tail in system[1], while
+// implicit-prefix drivers (OpenAI/Gemini) join both verbatim.
+func buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) (staticPrompt, dynamicTail string, rulesRes RulesLoadResult) {
 	staticCaller := strings.TrimSpace(callerSystem)
-	var dynamicTail string
+	var callerDynamicTail string
 	if subtaskDepth == 0 && !strings.Contains(callerSystem, "<inherited_parent_constraints>") {
-		staticCaller, dynamicTail = splitCallerSystemDynamicTail(callerSystem)
+		staticCaller, callerDynamicTail = splitCallerSystemDynamicTail(callerSystem)
 	}
 	var b strings.Builder
 	if staticCaller != "" {
@@ -190,7 +183,6 @@ func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch,
 		}
 	}
 
-	var rulesRes RulesLoadResult
 	// Subtasks already inherit parent <project_instructions> via callerSystem; avoid
 	// re-reading root files at subtaskDepth > 0 unless parentSystem lacked them.
 	alreadyHasProjectRules := strings.Contains(callerSystem, "<project_instructions ")
@@ -205,22 +197,23 @@ func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch,
 			b.WriteString("\n\n")
 		}
 	}
+	var dyn strings.Builder
 	// Place semi-dynamic host blocks (<project_memory>, skill catalog) after static
 	// guidelines, environment, and project_instructions so edits to memory or skills
 	// do not invalidate the static KV-cache prefix.
-	if dynamicTail != "" {
-		b.WriteString(dynamicTail)
-		b.WriteString("\n\n")
+	if callerDynamicTail != "" {
+		dyn.WriteString(callerDynamicTail)
+		dyn.WriteString("\n\n")
 	}
 	// Place Plan-mode consent guidance at the tail so promoting Plan -> Build
 	// preserves the entire static guidelines + environment + project_instructions prefix.
 	// External PM/QA portal sessions have no desktop plan_consent UI and manage
 	// Plan -> Build transitions via their own portal workflow.
 	if strings.EqualFold(strings.TrimSpace(effectiveMode), "plan") && subtaskDepth == 0 && !isExternalCollabSession(callerSystem) {
-		b.WriteString(planModeConsentGuidance)
-		b.WriteString("\n\n")
+		dyn.WriteString(planModeConsentGuidance)
+		dyn.WriteString("\n\n")
 	}
-	return strings.TrimSpace(b.String()), rulesRes
+	return strings.TrimSpace(b.String()), strings.TrimSpace(dyn.String()), rulesRes
 }
 
 // splitCallerSystemDynamicTail separates semi-dynamic host blocks (<project_memory>

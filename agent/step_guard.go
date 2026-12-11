@@ -360,6 +360,9 @@ func (e *Engine) runGracefulFinalizeStep(
 		finalMsgs, _ = recoverMessagesFromThinkingSignatureError(finalMsgs)
 	}
 	systemSuffix := strings.TrimSpace(req.SystemSuffix)
+	if st.systemSuffix != nil {
+		systemSuffix = strings.TrimSpace(*st.systemSuffix)
+	}
 	fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
 	// Preserve warm KV prompt caches under hardCapTokens instead of pruning mid-prefix
 	// on the final synthesis step.

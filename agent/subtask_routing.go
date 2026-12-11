@@ -345,6 +345,7 @@ func (e *Engine) runSubtask(
 		ProviderID:           childProv,
 		ModelID:              childModel,
 		Effort:               childEffort,
+		CodeIndexLSP:         parent.CodeIndexLSP,
 		System:               childSystem,
 		SystemSuffix:         "Subagent role: " + subType + ".",
 		RawSystemPrompt:      parent.RawSystemPrompt,

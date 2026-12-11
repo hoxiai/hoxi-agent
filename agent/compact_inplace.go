@@ -135,23 +135,37 @@ func (e *Engine) tryInPlaceCompaction(
 	if len(sourceMsgs) == 0 {
 		return "", false
 	}
-	httpReq, err := inPlace.Driver.BuildRequest(ModelRequest{
-		SessionID:    inPlace.SessionID,
-		CacheKey:     inPlace.CacheKey,
-		Target:       inPlace.Target,
-		System:       inPlace.System,
-		SystemSuffix: inPlace.SystemSuffix,
-		Messages:     buildInPlaceCompactionMessages(sourceMsgs, tail),
-		Tools:        inPlace.Tools,
-		MaxTokens:    inPlace.MaxTokens,
-		Effort:       inPlace.Effort,
-		FastMode:     inPlace.FastMode,
-	})
+	compactionMsgs := buildInPlaceCompactionMessages(sourceMsgs, tail)
+	buildReq := func(disableTools bool) (llm.StreamHTTPRequest, error) {
+		return inPlace.Driver.BuildRequest(ModelRequest{
+			SessionID:    inPlace.SessionID,
+			CacheKey:     inPlace.CacheKey,
+			Target:       inPlace.Target,
+			System:       inPlace.System,
+			SystemSuffix: inPlace.SystemSuffix,
+			Messages:     compactionMsgs,
+			Tools:        inPlace.Tools,
+			DisableTools: disableTools,
+			MaxTokens:    inPlace.MaxTokens,
+			Effort:       inPlace.Effort,
+			FastMode:     inPlace.FastMode,
+		})
+	}
+	disableTools := len(inPlace.Tools) > 0
+	httpReq, err := buildReq(disableTools)
 	if err != nil {
 		return "", false
 	}
 	openStarted := time.Now()
 	resp, err := e.openTurnStream(ctx, httpReq, inPlace.TurnState)
+	if err != nil && disableTools && isUnsupportedToolChoiceError(err) {
+		// Some third-party relays reject tool_choice="none"; retry once with the
+		// exact same Tools prefix and prompt-only tool prohibition to keep warm cache.
+		if fallbackReq, fErr := buildReq(false); fErr == nil {
+			openStarted = time.Now()
+			resp, err = e.openTurnStream(ctx, fallbackReq, inPlace.TurnState)
+		}
+	}
 	headerLatency := time.Since(openStarted)
 	if err != nil {
 		return "", false

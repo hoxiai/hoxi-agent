@@ -223,14 +223,19 @@ func (e *Engine) prepareTurnConfigAndAgents(req *TurnRequest) (map[string]any, m
 }
 
 func (e *Engine) assembleSystemPrompt(req TurnRequest, callerSystem, driverPatch, effectiveMode string, cfgDoc map[string]any, target llm.StreamTarget) (string, RulesLoadResult) {
+	staticPart, dynamicTail, rulesRes := e.assembleSystemPromptParts(req, callerSystem, driverPatch, effectiveMode, cfgDoc, target)
+	return appendSystemPromptSuffix(staticPart, dynamicTail), rulesRes
+}
+
+func (e *Engine) assembleSystemPromptParts(req TurnRequest, callerSystem, driverPatch, effectiveMode string, cfgDoc map[string]any, target llm.StreamTarget) (string, string, RulesLoadResult) {
 	if e.customSystemPrompt || req.RawSystemPrompt {
-		return buildCustomSystemPrompt(req.WorktreeDir, callerSystem, driverPatch, e.includeEnvironment), RulesLoadResult{}
+		return buildCustomSystemPrompt(req.WorktreeDir, callerSystem, driverPatch, e.includeEnvironment), "", RulesLoadResult{}
 	}
 	effectivePatch := strings.TrimSpace(driverPatch)
 	if !isPackagedAppSession(callerSystem) && !(req.SubtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")) && isOpenAIResponsesReasoningModel(target.ModelID) {
 		effectivePatch = appendSystemPromptSuffix(effectivePatch, openAIReasoningCodingGuidance)
 	}
-	return buildSystemPromptWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
+	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
 }
 
 // ForgetSession removes cached cross-turn context calibration/prefix snapshots
