@@ -125,69 +125,82 @@ func snapshotSubtaskBucketLocked(bucket *sessionSubtaskBucket) persistedSubtaskB
 	return snap
 }
 
-func marshalBoundedSubtaskBucket(snap persistedSubtaskBucket, requiredID string) ([]byte, bool, bool) {
-	req := strings.TrimSpace(requiredID)
-	fitOldestFirst := func(s persistedSubtaskBucket) ([]byte, bool) {
-		for len(s.Items) > 0 {
-			raw, err := json.Marshal(s)
-			if err != nil {
-				return nil, false
-			}
-			if len(raw) <= maxPersistedSubtaskFileBytes {
-				return raw, true
-			}
-			if len(s.Items) == 1 {
-				return nil, false
-			}
-			// Drop the oldest non-required item first so requiredID survives when possible.
-			dropIdx := 0
-			if req != "" && s.Items[0].ID == req {
-				dropIdx = 1
-			}
-			dropped := s.Items[dropIdx].ID
-			next := make([]persistedSubtaskEntry, 0, len(s.Items)-1)
-			next = append(next, s.Items[:dropIdx]...)
-			next = append(next, s.Items[dropIdx+1:]...)
-			s.Items = next
-			if s.LatestExecutorID == dropped {
-				s.LatestExecutorID = ""
-			}
-		}
-		return nil, false
+func singlePersistedSubtaskFits(version int, latestExecID string, item persistedSubtaskEntry) bool {
+	single := persistedSubtaskBucket{
+		Version: version,
+		Items:   []persistedSubtaskEntry{item},
 	}
+	if latestExecID == item.ID {
+		single.LatestExecutorID = latestExecID
+	}
+	raw, err := json.Marshal(single)
+	return err == nil && len(raw) <= maxPersistedSubtaskFileBytes
+}
 
-	if raw, ok := fitOldestFirst(snap); ok {
-		return raw, true, true
-	}
-	if req == "" {
+func marshalBoundedSubtaskBucket(snap persistedSubtaskBucket, requiredID string) ([]byte, bool, bool) {
+	if len(snap.Items) == 0 {
 		return nil, false, false
 	}
-	// The updated item itself exceeded maxPersistedSubtaskFileBytes. Strip it
-	// from the disk snapshot (and clear LatestExecutorID if it pointed there)
-	// so any older version on disk is invalidated rather than silently resumed
-	// after a restart.
-	pruned := persistedSubtaskBucket{
+	if raw, err := json.Marshal(snap); err == nil && len(raw) <= maxPersistedSubtaskFileBytes {
+		return raw, true, true
+	}
+
+	req := strings.TrimSpace(requiredID)
+	includesRequired := true
+	filtered := persistedSubtaskBucket{
 		Version:          snap.Version,
 		LatestExecutorID: snap.LatestExecutorID,
 		Items:            make([]persistedSubtaskEntry, 0, len(snap.Items)),
 	}
+	// First exclude any individual entry that exceeds maxPersistedSubtaskFileBytes
+	// on its own so an oversized in-memory subtask never evicts smaller recoverable
+	// siblings during total-budget pruning.
 	for _, item := range snap.Items {
-		if item.ID == req {
-			if pruned.LatestExecutorID == req {
-				pruned.LatestExecutorID = ""
+		if !singlePersistedSubtaskFits(snap.Version, snap.LatestExecutorID, item) {
+			if filtered.LatestExecutorID == item.ID {
+				filtered.LatestExecutorID = ""
+			}
+			if req != "" && item.ID == req {
+				includesRequired = false
 			}
 			continue
 		}
-		pruned.Items = append(pruned.Items, item)
+		filtered.Items = append(filtered.Items, item)
 	}
-	if len(pruned.Items) == 0 {
+	if len(filtered.Items) == 0 {
 		return nil, false, false
 	}
-	raw, ok := fitOldestFirst(pruned)
-	if !ok {
-		return nil, false, false
+
+	preserveReq := req
+	if !includesRequired {
+		preserveReq = ""
 	}
-	return raw, false, true
+	for len(filtered.Items) > 0 {
+		raw, err := json.Marshal(filtered)
+		if err != nil {
+			return nil, false, false
+		}
+		if len(raw) <= maxPersistedSubtaskFileBytes {
+			return raw, includesRequired, true
+		}
+		if len(filtered.Items) == 1 {
+			return nil, false, false
+		}
+		// Drop the oldest non-required item first so requiredID survives when possible.
+		dropIdx := 0
+		if preserveReq != "" && filtered.Items[0].ID == preserveReq {
+			dropIdx = 1
+		}
+		dropped := filtered.Items[dropIdx].ID
+		next := make([]persistedSubtaskEntry, 0, len(filtered.Items)-1)
+		next = append(next, filtered.Items[:dropIdx]...)
+		next = append(next, filtered.Items[dropIdx+1:]...)
+		filtered.Items = next
+		if filtered.LatestExecutorID == dropped {
+			filtered.LatestExecutorID = ""
+		}
+	}
+	return nil, false, false
 }
 
 func isCurrentSubtaskSeq(sid string, expectedSeq uint64) bool {

@@ -704,6 +704,61 @@ func TestSubtaskStateOversizedUpdateInvalidatesStaleDiskAutoResume(t *testing.T)
 	if _, ok := loadSessionSubtask(sidMixed, "sub_small_gen", ws); !ok {
 		t.Fatal("mixed session restart should preserve unaffected small sibling subtask")
 	}
+
+	// Case 3: Save small record A, then an oversized (>2 MiB) record, then small record B.
+	// Clearing memory to simulate restart MUST recover BOTH A and B (A must not be evicted
+	// by the individually oversized record still sitting in memory).
+	sidSandwich := "ses_oversized_sandwich"
+	t.Cleanup(func() { DeleteSessionSubtasks(sidSandwich) })
+	if r := saveSessionSubtaskWithResult(sidSandwich, savedSubtaskState{
+		ID:           "sub_small_a",
+		SubagentType: "general",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "task A"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "done A"}}},
+		},
+	}); !r.InMemory || !r.Persisted {
+		t.Fatalf("small A save = %+v", r)
+	}
+	if r := saveSessionSubtaskWithResult(sidSandwich, savedSubtaskState{
+		ID:           "sub_oversized_mid",
+		SubagentType: "executor",
+		ProviderID:   "openai",
+		ModelID:      "gpt-5-mini",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "huge task"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: oversizedText}}},
+		},
+	}); !r.InMemory || r.Persisted {
+		t.Fatalf("oversized mid save = %+v, want InMemory=true Persisted=false", r)
+	}
+	if r := saveSessionSubtaskWithResult(sidSandwich, savedSubtaskState{
+		ID:           "sub_small_b",
+		SubagentType: "general",
+		WorktreeDir:  ws,
+		Messages: []Message{
+			{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "task B"}}},
+			{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentText, Text: "done B"}}},
+		},
+	}); !r.InMemory || !r.Persisted {
+		t.Fatalf("small B save = %+v, want InMemory=true Persisted=true", r)
+	}
+
+	clearInMemorySubtaskCacheForTest(sidSandwich)
+	if _, ok := loadSessionSubtask(sidSandwich, "sub_small_a", ws); !ok {
+		t.Fatal("restart must preserve earlier small record A after saving B behind an oversized record")
+	}
+	if _, ok := loadSessionSubtask(sidSandwich, "sub_small_b", ws); !ok {
+		t.Fatal("restart must recover small record B")
+	}
+	if _, ok := loadSessionSubtask(sidSandwich, "sub_oversized_mid", ws); ok {
+		t.Fatal("restart must not load individually oversized record")
+	}
+	if _, ok := loadLatestSessionExecutor(sidSandwich, "openai", "gpt-5-mini", ws); ok {
+		t.Fatal("restart must keep LatestExecutorID cleared when oversized executor was excluded")
+	}
 }
 
 func clearInMemorySubtaskCacheForTest(sid string) {
