@@ -140,6 +140,10 @@ func canonicalToolSignature(call ToolCall) string {
 	}
 	var normalized any
 	if json.Unmarshal(call.Input, &normalized) == nil {
+		// The Bash timeline label can change between attempts at the same command.
+		if args, ok := normalized.(map[string]any); ok && name == "bash" {
+			delete(args, "description")
+		}
 		if b, err := json.Marshal(normalized); err == nil {
 			return name + "\x00" + string(b)
 		}

@@ -26,14 +26,15 @@ type bashTool struct{}
 
 func (t *bashTool) Name() string { return "bash" }
 func (t *bashTool) Description() string {
-	return "Execute a shell command in the workspace directory with bounded output and timeout, or manage long-lived session-owned background commands (such as dev servers) via run_in_background and action=output|stop|list."
+	return "Run a workspace command with bounded output and timeout, or manage session background jobs. Include a description for each run."
 }
 func (t *bashTool) IsReadOnly() bool { return false }
 func (t *bashTool) Parameters() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"command":           map[string]any{"type": "string", "description": "Shell command to execute (required when starting a foreground or background command)"},
+			"command":           map[string]any{"type": "string", "description": "Shell command (required for run)"},
+			"description":       map[string]any{"type": "string", "description": "Brief verb + target in the user's language. Name writes or deploys. No preamble, command, secrets or results."},
 			"timeoutMs":         map[string]any{"type": "integer", "description": "Timeout in milliseconds before a running foreground command is promoted to background or stopped if background slots are full (default 120000, max 600000)"},
 			"run_in_background": map[string]any{"type": "boolean", "description": "Set true ONLY for long-lived dev servers or watchers so the call returns a procId immediately while keeping the server alive across steps/turns"},
 			"action":            map[string]any{"type": "string", "enum": []string{"run", "output", "stop", "list"}, "description": "Background lifecycle action: 'output' reads unread logs for procId, 'stop' terminates procId, 'list' lists background commands in this session"},
