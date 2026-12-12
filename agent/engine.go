@@ -235,15 +235,17 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	loopGuard := newStepLoopGuard()
 
 	msgs := make([]Message, 0, len(req.History)+2)
-	msgs = append(msgs, req.History...)
+	msgs = withoutClientVideos(append(msgs, req.History...))
 	userContent := req.UserBlocks
 	if len(userContent) == 0 {
 		userContent = []ContentBlock{{Type: ContentText, Text: req.UserPrompt}}
 	}
 	msgs = appendCanonicalUserBlocks(msgs, userContent)
+	var videos videoTurn
+	videos.prepare(msgs, target, req.SubtaskDepth)
 	historyLen := len(msgs) - 1
 	if req.OnFinalMessages != nil {
-		defer func() { req.OnFinalMessages(msgs) }()
+		defer func() { req.OnFinalMessages(withoutClientVideos(msgs)) }()
 	}
 	if req.SubtaskDepth == 0 && effectiveCacheKey != "" {
 		if hasPriorSnap {
@@ -269,14 +271,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		}
 	}
 
-	partSeq := 0
-	nextPartID := func(prefix string) string {
-		emitMu.Lock()
-		partSeq++
-		id := fmt.Sprintf("%s_%d", prefix, partSeq)
-		emitMu.Unlock()
-		return id
-	}
+	nextPartID := newPartIDSource()
 
 	if req.SubtaskDepth == 0 && rulesLoad.OverBudget {
 		emit(EngineEvent{
@@ -348,6 +343,7 @@ stepLoop:
 				tokenTracker.InvalidateAnchor(true)
 			}
 		}
+		videos.prepare(msgs, target, req.SubtaskDepth)
 		maxOut := target.OutputLimit
 		if maxOut <= 0 {
 			if isOpenAIResponsesReasoningModel(target.ModelID) {
@@ -395,6 +391,7 @@ stepLoop:
 
 		buildStepReq := func() (llm.StreamHTTPRequest, error) {
 			return drv.BuildRequest(ModelRequest{
+				videos:       videos.forTarget(target),
 				SessionID:    req.SessionID,
 				CacheKey:     req.CacheKey,
 				Target:       target,
@@ -692,6 +689,9 @@ stepLoop:
 
 		if len(streamed.toolCalls) > 0 {
 			streamed.asstBlocks, streamed.toolCalls = disambiguateToolCallIDs(msgs, streamed.asstBlocks, streamed.toolCalls)
+			if err := videos.bind(streamed.toolCalls, target, streamed.stepFinish); err != nil {
+				return err
+			}
 		}
 		msgs = appendAssistantBlocks(msgs, streamed.asstBlocks)
 
@@ -781,7 +781,7 @@ stepLoop:
 			e.promoteTurnModeToBuild(steerState)
 		}
 		if step == maxSteps {
-			finalBlocks, err := e.runGracefulFinalizeStep(ctx, steerState, maxOut, foldUnsignedToolSteps, &emptyReplyRetried, nextPartID)
+			finalBlocks, err := e.runGracefulFinalizeStep(ctx, steerState, maxOut, foldUnsignedToolSteps, &emptyReplyRetried, nextPartID, &videos)
 			if err == errFinalizerSteered {
 				continue
 			}

@@ -339,6 +339,7 @@ func (e *Engine) runGracefulFinalizeStep(
 	foldUnsignedToolSteps bool,
 	emptyReplyRetried *bool,
 	nextPartID func(string) string,
+	videos *videoTurn,
 ) ([]ContentBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -386,6 +387,7 @@ func (e *Engine) runGracefulFinalizeStep(
 			tools = *st.toolSpecs
 		}
 		return drv.BuildRequest(ModelRequest{
+			videos:       videos.forTarget(target),
 			SessionID:    req.SessionID,
 			CacheKey:     req.CacheKey,
 			Target:       target,
@@ -393,7 +395,7 @@ func (e *Engine) runGracefulFinalizeStep(
 			SystemSuffix: systemSuffix,
 			Messages:     finalMsgs,
 			Tools:        tools,
-			DisableTools: keepTools,
+			DisableTools: keepTools || videos.forTarget(target) != nil,
 			MaxTokens:    maxOut,
 			Effort:       *st.effectiveEffort,
 		})

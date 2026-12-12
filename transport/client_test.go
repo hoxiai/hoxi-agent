@@ -16,6 +16,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestVideoReadPinsApprovedDestination(t *testing.T) {
+	cfg := ProviderConfig{ID: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1"}
+	requests := 0
+	client := NewClient(WithResolver(func(_, _ string) (ProviderConfig, bool) { return cfg, true }),
+		WithHTTPTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
+			if req.URL.String() != "https://api.openai.com/v1/responses" {
+				t.Fatal("unexpected request to " + req.URL.Host)
+			}
+			return &http.Response{StatusCode: 307, Header: http.Header{"Location": {"https://proxy.example.com/v1/responses"}}, Body: http.NoBody}, nil
+		})))
+	r := llm.StreamHTTPRequest{Target: client.ResolveStreamTarget(cfg.ID, "gpt-6.3-astra"), Body: []byte(`{"stream":true}`)}
+	if _, err := client.OpenStream(t.Context(), r); err == nil || requests != 1 {
+		t.Fatalf("redirect was not refused: %v", err)
+	}
+	cfg.BaseURL = "https://proxy.example.com/v1"
+	if _, err := client.OpenStream(t.Context(), r); err == nil || requests != 1 {
+		t.Fatalf("resolver change was not refused: %v", err)
+	}
+}
+
 func TestClientProtocolsAndAuthHeaders(t *testing.T) {
 	tests := []struct {
 		name           string

@@ -14,17 +14,22 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 	codexBackend := isCodexBackendTarget(req.Target)
 	freeformPatchHistory := supportsFreeformApplyPatch(req.Target)
 	useFreeformPatchTool := freeformPatchHistory && toolSpecsContain(req.Tools, "apply_patch")
-	hardened := hardenMessagesForRequest(req.Messages, false)
+	videos := req.videos.forTarget(req.Target)
+	hardened := videos.withRefs(hardenMessagesForRequest(req.Messages, false))
 	inputItems := make([]map[string]any, 0, len(hardened))
 	customCallIDs := make(map[string]bool)
 	for _, m := range hardened {
 		if m.Role == RoleSystem {
 			continue
 		}
+		if output := videos.replayStep(m); output != nil {
+			inputItems = append(inputItems, output...)
+			continue
+		}
 		hasUserMedia := false
 		if m.Role == RoleUser {
 			for _, b := range m.Content {
-				if b.Type == ContentMedia && b.Data != "" && b.MimeType != "" {
+				if (b.Type == ContentMedia && b.Data != "" && b.MimeType != "") || videos.hasRef(b.ID) {
 					hasUserMedia = true
 					break
 				}
@@ -32,6 +37,14 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 		}
 		var userMulti []map[string]any
 		for _, b := range m.Content {
+			if m.Role == RoleUser && b.Type == ContentText && videos.hasRef(b.ID) {
+				userMulti = append(userMulti, map[string]any{"type": "input_video_reference", "execution": "client", "video_id": b.ID})
+				continue
+			}
+			if item := videos.replay(b); item != nil {
+				inputItems = append(inputItems, item)
+				continue
+			}
 			switch b.Type {
 			case ContentThinking:
 				if b.Signature != "" {
@@ -188,9 +201,15 @@ func (d *openaiDriver) buildResponsesRequest(req ModelRequest) (llm.StreamHTTPRe
 		}
 		payload["tools"] = tools
 		payload["parallel_tool_calls"] = true
-		if req.DisableTools {
-			payload["tool_choice"] = "none"
-		}
+	}
+	if videos != nil {
+		tools, _ := payload["tools"].([]map[string]any)
+		payload["tools"] = append(tools, map[string]any{"type": "video_read", "execution": "client"})
+		payload["parallel_tool_calls"] = false
+		payload["include"] = []string{"reasoning.encrypted_content"}
+	}
+	if req.DisableTools && payload["tools"] != nil {
+		payload["tool_choice"] = "none"
 	}
 	if codexBackend {
 		llm.NormalizeCodexResponsesMap(payload)
@@ -210,6 +229,7 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 	}
 	calls := make(map[string]*respCall)
 	customCalls := make(map[string]*respCall)
+	var videoReply videoResponse
 	emittedCalls := make(map[string]bool)
 	emittedReasoningSig := make(map[string]bool)
 	reasoningBlockByItem := make(map[string]int)
@@ -578,6 +598,10 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 				return emitFunctionCallItem(item, false)
 			case "custom_tool_call":
 				return emitCustomToolCallItem(item, false)
+			case "video_metadata_call", "video_read_call":
+				sealActiveTextBlock()
+				sealReasoningBlock()
+				return videoReply.emitCall(item, emittedCalls, emit)
 			}
 		case "response.completed", "response.incomplete":
 			terminal = true
@@ -599,6 +623,7 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 				// Backfill any output items omitted from incremental delta/output_item.done
 				// events by compatible gateways, deduplicated against already-streamed items.
 				if output, ok := respObj["output"].([]any); ok {
+					videoReply.output = output
 					matchedAnyStreamedItem := false
 					for _, rawItem := range output {
 						item, _ := rawItem.(map[string]any)
@@ -606,6 +631,13 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 							continue
 						}
 						switch item["type"] {
+						case "video_metadata_call", "video_read_call":
+							if incomplete {
+								return fmt.Errorf("incomplete client video response")
+							}
+							if err := videoReply.emitCall(item, emittedCalls, emit); err != nil {
+								return err
+							}
 						case "function_call":
 							if err := emitFunctionCallItem(item, incomplete); err != nil {
 								return err

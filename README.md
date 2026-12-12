@@ -84,3 +84,11 @@ func main() {
 ## Full Coding Preset (Hoxi Compatibility)
 
 Hoxi Desktop uses `agent.NewDefaultEngine(stream)` (pre-wired with the full tool registry, `hoxi.json` project config overlay, rules loading, and host-tool hooks) alongside `agent.SetDiagnosticRecorder(...)`, `agent.SetEngineAuthPathFunc(...)`, and `llm.SetGlobalHomeDirFunc(...)`.
+
+## Optional client-side video understanding
+
+For the official OpenAI Responses API and `gpt-6.3-astra`, check `target.SupportsClientVideoRead()` and pass trusted clips as `agent.ContentClientVideo` blocks in `TurnRequest.UserBlocks` (`Data` is standard base64, not a URL; set `MimeType` and `Filename`). This is analysis, not video generation. It requires local `ffmpeg` and `ffprobe` with `fd:` support on `PATH`.
+
+Require explicit consent in `PermissionHook` for every `video_read` request, including metadata. Do not use an unconditional allow hook. Original files stay local, but approved metadata, frames and audio go to OpenAI and may be resent and billed during the turn. Custom `StreamClient` implementations must pin the destination and reject redirects. Decoder limits are not an OS sandbox.
+
+Each turn accepts up to 8 clips (20 MiB total), 12 reads and 16 MiB of encoded results before replay. Each read is limited to 30 seconds, 32 frames and 20 seconds of decoding time. Reattach clips for new reads in subsequent turns.

@@ -22,11 +22,14 @@ const (
 type ContentType string
 
 const (
-	ContentText       ContentType = "text"
-	ContentMedia      ContentType = "media"
-	ContentThinking   ContentType = "thinking"
-	ContentToolUse    ContentType = "tool_use"
-	ContentToolResult ContentType = "tool_result"
+	ContentText  ContentType = "text"
+	ContentMedia ContentType = "media"
+	// ContentClientVideo carries a user attachment only until scoped to a turn.
+	// Unlike ContentMedia it must never be sent as inline file data.
+	ContentClientVideo ContentType = "client_video"
+	ContentThinking    ContentType = "thinking"
+	ContentToolUse     ContentType = "tool_use"
+	ContentToolResult  ContentType = "tool_result"
 )
 
 // ContentBlock is a provider-agnostic message block preserved across turns.
@@ -56,6 +59,7 @@ type Message struct {
 
 // ToolCall represents a single model-requested tool invocation.
 type ToolCall struct {
+	video      *videoCall // only populated by native Responses output items
 	ID         string
 	Name       string
 	Input      json.RawMessage
@@ -103,6 +107,7 @@ type StreamEvent struct {
 
 // ModelRequest is the canonical input to ModelDriver.BuildRequest.
 type ModelRequest struct {
+	videos       *videoTurn
 	SessionID    string
 	CacheKey     string
 	Target       llm.StreamTarget

@@ -681,6 +681,9 @@ func buildSubtaskSystemPrompt(spec llm.AgentSpec, readOnly bool, parentSystem st
 }
 
 func (e *Engine) isParallelSafeCall(call ToolCall, parentMode string, agentMap map[string]llm.AgentSpec) bool {
+	if call.video != nil {
+		return false // serialize approval, decoding and the shared turn budget
+	}
 	if call.Name != "task" {
 		return e.isReadOnlyCall(call.Name)
 	}

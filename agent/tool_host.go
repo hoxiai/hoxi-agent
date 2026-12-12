@@ -163,7 +163,7 @@ type hoxiVideoTool struct{}
 
 func (t *hoxiVideoTool) Name() string { return "hoxi_video" }
 func (t *hoxiVideoTool) Description() string {
-	return "Generate text-to-video or image-to-video clips: checks the active session model's native video capability first, then configured local video models (Veo, Sora, Wan, Seedance, Kling, CogVideo), and saves outputs to disk (fall back to hoxi_tools only if unavailable)."
+	return "Generate text-to-video or image-to-video clips using a configured generator (Veo, Wan, Seedance, Kling, CogVideo). Omit model overrides to use the session/default generator. Not for video analysis or capability questions. Use external hoxi_tools only when requested."
 }
 func (t *hoxiVideoTool) IsReadOnly() bool { return false }
 func (t *hoxiVideoTool) Parameters() map[string]any {

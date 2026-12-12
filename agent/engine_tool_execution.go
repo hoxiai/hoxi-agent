@@ -6,9 +6,15 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
+
+func newPartIDSource() func(string) string {
+	var seq atomic.Uint64
+	return func(prefix string) string { return fmt.Sprintf("%s_%d", prefix, seq.Add(1)) }
+}
 
 // disambiguateToolCallIDs ensures every tool call emitted in the current step
 // has a session-unique ID (never colliding with prior history or an earlier
@@ -310,11 +316,17 @@ func (e *Engine) runSingleTool(
 		stopWatch  func()
 		cancelTool context.CancelFunc
 	)
-	if isSteerInterruptibleReadTool(call.Name) && tc.Steer != nil {
+	if (call.video != nil || isSteerInterruptibleReadTool(call.Name)) && tc.Steer != nil {
 		toolCtx, cancelTool = context.WithCancel(ctx)
 		steerFired, stopWatch = watchSteerCancel(toolCtx, tc.Steer, cancelTool)
 	}
-	out, err := e.registry.Execute(toolCtx, callTC, call, permHook)
+	var out ToolOutput
+	var err error
+	if call.video != nil {
+		out, err = call.video.execute(toolCtx, callTC, call, permHook)
+	} else {
+		out, err = e.registry.Execute(toolCtx, callTC, call, permHook)
+	}
 	if stopWatch != nil {
 		stopWatch()
 	}

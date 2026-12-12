@@ -223,6 +223,14 @@ func (c *Client) OpenStream(ctx context.Context, req llm.StreamHTTPRequest) (*ht
 		return nil, fmt.Errorf("invalid endpoint URL for provider %q", req.Target.ProviderID)
 	}
 	endpointURL := ResolveEndpointURL(baseURL, req.Target)
+	videoRead := req.Target.SupportsClientVideoRead()
+	if videoRead {
+		actual := req.Target
+		actual.BaseURL = endpointURL
+		if !actual.SupportsClientVideoRead() {
+			return nil, errors.New("video read destination changed")
+		}
+	}
 
 	stallLimit := c.stallTimeout
 	if !c.stallSet && stallLimit == 0 {
@@ -264,6 +272,9 @@ func (c *Client) OpenStream(ctx context.Context, req llm.StreamHTTPRequest) (*ht
 	started := time.Now()
 	rt := c.selectTransport(req.ForceHTTP1)
 	client := &http.Client{Transport: rt}
+	if videoRead {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		if timer != nil {
