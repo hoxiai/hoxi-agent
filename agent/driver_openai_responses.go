@@ -426,7 +426,7 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		return nil
 	}
 
-	err := readSSEFrames(ctx, body, func(frame sseRawFrame) error {
+	err := readSSEFramesUntil(ctx, body, &terminal, func(frame sseRawFrame) error {
 		data := strings.TrimSpace(frame.Data)
 		if data == "" || data == "[DONE]" {
 			return nil
@@ -439,9 +439,12 @@ func parseOpenAIResponsesSSE(ctx context.Context, body io.Reader, emit func(Stre
 		if t, _ := raw["type"].(string); t != "" {
 			eventType = t
 		}
+		if terminal && eventType != "error" && eventType != "response.failed" {
+			return nil
+		}
 		switch eventType {
 		case "error", "response.failed":
-			return fmt.Errorf("openai responses stream error: %s", data)
+			return openAIStreamEventError("openai responses stream error: " + data)
 		case "response.output_text.delta":
 			if d, _ := raw["delta"].(string); d != "" {
 				sealReasoningBlock()

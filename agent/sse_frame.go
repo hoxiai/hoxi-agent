@@ -42,6 +42,27 @@ func isCompleteSingleSSEPayload(s string) bool {
 // endings, AND OpenAI-compatible relays that emit consecutive `data: {...}\n`
 // lines without blank separator lines.
 func readSSEFrames(ctx context.Context, body io.Reader, onFrame func(sseRawFrame) error) error {
+	return readSSEFramesUntil(ctx, body, nil, onFrame)
+}
+
+// Once the driver sees an explicit terminal frame, drain only bytes already
+// buffered (a relay may have appended a semantic error), never the connection.
+type terminalBoundSSEReader struct {
+	body     io.Reader
+	terminal *bool
+}
+
+func (r terminalBoundSSEReader) Read(p []byte) (int, error) {
+	if *r.terminal {
+		return 0, io.EOF
+	}
+	return r.body.Read(p)
+}
+
+func readSSEFramesUntil(ctx context.Context, body io.Reader, terminal *bool, onFrame func(sseRawFrame) error) error {
+	if terminal != nil {
+		body = terminalBoundSSEReader{body, terminal}
+	}
 	reader := bufio.NewReaderSize(body, 64*1024)
 	var eventType string
 	var dataLines []string
@@ -67,7 +88,7 @@ func readSSEFrames(ctx context.Context, body io.Reader, onFrame func(sseRawFrame
 			return ctx.Err()
 		}
 		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		if terminal == nil && err != nil && !errors.Is(err, io.EOF) {
 			// If a complete JSON/DONE SSE payload was already buffered on a prior
 			// newline before the peer dropped the connection without a trailing
 			// blank line, flush it before returning the transport error.
@@ -105,10 +126,22 @@ func readSSEFrames(ctx context.Context, body io.Reader, onFrame func(sseRawFrame
 					val = val[1:]
 				}
 				dataLines = append(dataLines, val)
+				// Some OpenAI relays never send the optional blank separator
+				// after their last JSON/DONE line. Don't read ahead to dispatch it.
+				if terminal != nil && isCompleteSingleSSEPayload(strings.Join(dataLines, "\n")) {
+					if fErr := flush(); fErr != nil {
+						return fErr
+					}
+				}
 			}
 		}
 		if errors.Is(err, io.EOF) {
 			return flush()
+		}
+		if err != nil {
+			// OpenAI's complete payload (if any) was dispatched above, even
+			// when Read returned its last bytes and a reset together.
+			return err
 		}
 	}
 }

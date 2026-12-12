@@ -74,6 +74,9 @@ func applyCodexTurnStateHeader(req *llm.StreamHTTPRequest, turnState string) {
 // RunTurn and target. Attach to a per-attempt copy so retries see a token from
 // response headers even when the stream body failed to finish.
 func (e *Engine) openTurnStream(ctx context.Context, req llm.StreamHTTPRequest, state *string) (*http.Response, error) {
+	if req.Target.Protocol == llm.ProtocolOpenAI {
+		return e.openChatStream(ctx, req)
+	}
 	if state == nil || req.Target.Protocol != llm.ProtocolOpenAIResponses {
 		return e.stream.OpenStream(ctx, req)
 	}

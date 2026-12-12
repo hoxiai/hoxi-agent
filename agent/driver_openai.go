@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
@@ -382,9 +383,19 @@ func (d *openaiDriver) ParseSSE(ctx context.Context, body io.Reader, emit func(S
 	return parseOpenAIChatSSE(ctx, body, emit)
 }
 
+type openAIStreamEventError string
+
+func (e openAIStreamEventError) Error() string { return string(e) }
+
 func isPostTerminalDisconnectError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var eventErr openAIStreamEventError
+	if errors.As(err, &eventErr) {
+		// Only an explicit relay-reported body disconnect, not an API code
+		// such as internal_error, can stand in for a transport-level reset.
+		return llm.IsStreamDisconnectMessage(eventErr.Error())
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) || llm.IsHTTP2ProtocolError(err) {
 		return true
@@ -406,8 +417,15 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 	}
 	var orderedCalls []*tcAcc
 	activeByIndex := make(map[int]*tcAcc)
+	indexByID := make(map[string]int)
 	allHaveExplicitIndex := true
 	var finishReason string
+	var trailerTimer *time.Timer
+	defer func() {
+		if trailerTimer != nil {
+			trailerTimer.Stop()
+		}
+	}()
 	var sawDone bool
 	var usage *TokenUsage
 	var inlineThink inlineThinkFilter
@@ -429,7 +447,7 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 		}
 	}
 
-	err := readSSEFrames(ctx, body, func(frame sseRawFrame) error {
+	err := readSSEFramesUntil(ctx, body, &sawDone, func(frame sseRawFrame) error {
 		data := strings.TrimSpace(frame.Data)
 		if data == "" {
 			return nil
@@ -447,7 +465,10 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 			if msg == "" {
 				msg = data
 			}
-			return fmt.Errorf("openai stream error: %s", msg)
+			return openAIStreamEventError("openai stream error: " + msg)
+		}
+		if sawDone {
+			return nil
 		}
 		if u, ok := chunk["usage"].(map[string]any); ok {
 			tu := &TokenUsage{
@@ -485,6 +506,11 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 		}
 		c0, _ := choices[0].(map[string]any)
 		if fr, _ := c0["finish_reason"].(string); fr != "" {
+			if finishReason == "" {
+				if trailer, ok := body.(interface{ endChatTrailerWait() }); ok {
+					trailerTimer = time.AfterFunc(chatTrailerGrace, trailer.endChatTrailerWait)
+				}
+			}
 			finishReason = fr
 		}
 		delta, _ := c0["delta"].(map[string]any)
@@ -511,14 +537,17 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 				if tc == nil {
 					continue
 				}
+				id, _ := tc["id"].(string)
+				id = strings.TrimSpace(id)
 				idx := pos
 				if rawIdx, hasIdx := tc["index"]; hasIdx && rawIdx != nil {
 					idx = intFromAny(rawIdx)
 				} else {
 					allHaveExplicitIndex = false
+					if known, ok := indexByID[id]; ok {
+						idx = known
+					}
 				}
-				id, _ := tc["id"].(string)
-				id = strings.TrimSpace(id)
 				var name, args string
 				if fn, ok := tc["function"].(map[string]any); ok {
 					name, _ = fn["name"].(string)
@@ -543,6 +572,7 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 				}
 				if id != "" {
 					acc.id = id
+					indexByID[id] = idx
 				}
 				if sig := extractOpenAIToolThoughtSignature(tc); sig != "" {
 					acc.signature = sig
@@ -570,7 +600,7 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 	if err != nil {
 		// Losing only the optional include_usage trailer / [DONE] after a valid
 		// finish_reason must not discard completed choices or re-run the step.
-		if finishReason == "" || !isPostTerminalDisconnectError(err) {
+		if (!sawDone && finishReason == "") || !isPostTerminalDisconnectError(err) {
 			return err
 		}
 	}
@@ -585,6 +615,14 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 				return orderedCalls[i].index < orderedCalls[j].index
 			})
 		}
+		// Compatible relays can replay a complete delta. Deduplicate only
+		// identified, identical calls in the same slot of this response.
+		type callKey struct {
+			index          int
+			id, name, args string
+		}
+		seen := make(map[callKey]*ToolCall)
+		var ready []*ToolCall
 		for _, c := range orderedCalls {
 			if strings.TrimSpace(c.name) == "" {
 				if truncatedByLength {
@@ -609,10 +647,21 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 			if callID == "" {
 				callID = "call_oai_" + rand.Text()
 			}
-			emit(StreamEvent{
-				Kind:     EventToolCallReady,
-				ToolCall: &ToolCall{ID: callID, Name: c.name, Input: cleanedArgs, Signature: c.signature},
-			})
+			call := &ToolCall{ID: callID, Name: c.name, Input: cleanedArgs, Signature: c.signature}
+			if c.id != "" && len(orderedCalls) > 1 {
+				key := callKey{c.index, callID, c.name, string(cleanedArgs)}
+				if prev := seen[key]; prev != nil {
+					if prev.Signature == "" {
+						prev.Signature = c.signature
+					}
+					continue
+				}
+				seen[key] = call
+			}
+			ready = append(ready, call)
+		}
+		for _, call := range ready {
+			emit(StreamEvent{Kind: EventToolCallReady, ToolCall: call})
 		}
 	}
 	if usage != nil {

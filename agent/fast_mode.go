@@ -180,6 +180,12 @@ type sseServiceTierTap struct {
 	tier string
 }
 
+func (t *sseServiceTierTap) endChatTrailerWait() {
+	if body, ok := t.r.(interface{ endChatTrailerWait() }); ok {
+		body.endChatTrailerWait()
+	}
+}
+
 func (t *sseServiceTierTap) Read(p []byte) (int, error) {
 	n, err := t.r.Read(p)
 	if n > 0 {

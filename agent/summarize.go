@@ -238,7 +238,7 @@ func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, dr
 	if err := auto.beforeRequest(ctx); err != nil {
 		return "", err
 	}
-	resp, err := e.stream.OpenStream(ctx, httpReq)
+	resp, err := e.openTurnStream(ctx, httpReq, nil)
 	headerLatency := time.Since(openStarted)
 	if err != nil {
 		return "", err
