@@ -17,8 +17,8 @@ const (
 )
 
 // hardenMessagesForRequest enforces structural invariants required across
-// Anthropic, OpenAI, and Gemini APIs without modifying well-formed histories
-// (preserving byte-identical prefixes for upstream KV prompt caches):
+// Anthropic, OpenAI, and Gemini APIs without modifying canonical history.
+// Exact overlapping source is projected before protocol-specific coalescing.
 //   - when coalesceSameRole is true (Anthropic / Gemini), coalesces consecutive
 //     same-role messages (e.g. steering appended to a tool-result turn),
 //   - ensures every assistant ContentToolUse has a matching ContentToolResult in
@@ -27,6 +27,7 @@ const (
 //   - converts orphaned or duplicate ContentToolResult blocks into plain text so
 //     context is preserved without triggering upstream 400 tool_use_id errors.
 func hardenMessagesForRequest(msgs []Message, coalesceSameRole bool) []Message {
+	msgs = projectReadOverlaps(msgs)
 	if len(msgs) == 0 || isRequestHistoryWellFormed(msgs, coalesceSameRole) {
 		return msgs
 	}

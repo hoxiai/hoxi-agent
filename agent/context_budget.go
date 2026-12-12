@@ -80,6 +80,10 @@ func estimateMessageUnits(m Message, inActiveTurn bool) int {
 }
 
 func estimateTokens(msgs []Message, system string) int {
+	return estimateProjectedTokens(projectReadOverlaps(msgs), system)
+}
+
+func estimateProjectedTokens(msgs []Message, system string) int {
 	units := estimateTextUnits(system)
 	activeTurnStart := lastPlainUserMessageIndex(msgs)
 	for msgIdx, m := range msgs {
@@ -510,9 +514,10 @@ func estimateDeltaMessagesTokens(msgs []Message, startIdx int) int {
 	if startIdx >= len(msgs) {
 		return 0
 	}
+	msgs = projectReadTail(msgs, startIdx)
 	activeTurnStart := lastPlainUserMessageIndex(msgs)
 	units := 0
-	for i := startIdx; i < len(msgs); i++ {
+	for i := range msgs {
 		inActiveTurn := activeTurnStart < 0 || i >= activeTurnStart
 		units += estimateMessageUnits(msgs[i], inActiveTurn)
 	}
@@ -574,8 +579,9 @@ func pruneMeasuredToolResultsWithPlanPolicy(msgs []Message, fullSystem, worktree
 		}
 		candHeuristic := estimateTokens(cand, fullSystem)
 		delta := baseHeuristic - candHeuristic
-		if delta == 0 {
-			return baseTotal
+		if delta < 0 {
+			// Pruning a source can restore previously folded read lines.
+			return baseTotal + scaleTokenCount(-delta, scale)
 		}
 		return max(0, baseTotal-scaleTokenCount(delta, scale))
 	}

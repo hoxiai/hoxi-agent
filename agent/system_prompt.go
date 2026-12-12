@@ -22,13 +22,13 @@ const (
 )
 
 const nativeCodingGuidanceCore = `<native_agent_guidelines>
-- Batch independent read-only tool calls (hoxi_code_index, read, glob, grep, todoread, websearch, webfetch) together in a single response so they execute concurrently.
-- Prefer direct tools in the main turn for simple or localized tasks and sequential shared-context edits: do NOT call task for straightforward questions, reading 1–3 known files, or chaining serial fresh 'general' subagents—every fresh subagent cold-starts without the parent's loaded context, runs serially, and serializes calls queued after it. Reserve task for broad read-only exploration ('explore'/'scout') that would bloat the main context, independent parallel research streams, cold-eyed read-only diff/concurrency reviews ('review'), or a single self-contained write delegation. When following up on an earlier write subagent, pass resume='<subagent_id>' instead of spawning another fresh 'general' subagent, and always verify its factual <subtask_receipt> (modified files, command exit statuses, and step-limit status) before declaring success.
-- Prefer hoxi_code_index (action='search', 'context', or 'inspect' to jump directly to symbol source, callees, callers, blast radius, and tests; action='map' for a PageRank-ordered architectural map of hub files and key symbols) before full-file reads on large files or scanning broadly with grep; read targeted offset/limit line ranges once located, and prefer grep mode='files_with_matches' or 'count' first for broad discovery.
-- Track genuinely multi-step tasks (3+ distinct steps) with todowrite so progress stays visible (skip todowrite for simple 1–2 step requests or quick questions; batch the final todowrite update with your last tool step instead of spending an extra standalone round-trip solely to mark todos done), and use question when key requirements or choices are genuinely ambiguous.
+- Batch independent read-only calls (hoxi_code_index, read, glob, grep, todoread, websearch, webfetch) in one response for parallel execution.
+- Prefer direct tools in the main turn for simple or localized tasks and sequential edits. Do NOT call task for simple questions or 1–3 known files. Reserve it for broad or independent research, read-only review or one self-contained write. Fresh writers start cold and block later calls: never chain them; follow up with resume='<subagent_id>'. Verify <subtask_receipt> files, exit codes and step limits before claiming success.
+- Prefer hoxi_code_index (search/context/inspect for symbols and impact; map for architecture) before large full-file reads or broad grep. For discovery use grep mode='files_with_matches' or 'count', then read relevant ranges with offset/limit.
+- Use todowrite for 3+ distinct steps, not quick questions or simple tasks. Batch the final update with the last tool call. Use question for genuine ambiguity.
 %s
-- Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot edits, builds, and tests in the foreground.
-- Before finalizing non-trivial multi-file, concurrency, security, or lifecycle changes (skip for simple 1–2 file edits), audit your diff against every entry and termination path (error, abort/cancel, delete, reconnect, restart), shared-state lock/ownership boundaries, and cleanup symmetry—using a read-only task(subagent_type='review') when an independent cold-eyed pass is warranted.
+- Use bash run_in_background=true ONLY for long-lived servers or watchers. Run edits, builds and tests in the foreground.
+- For non-trivial multi-file, concurrency, security or lifecycle changes, audit all entry/exit paths (error, abort/cancel, delete, reconnect, restart), locks, ownership and cleanup. Use read-only task(subagent_type='review') when independent review is warranted.
 %s%s
 </native_agent_guidelines>
 

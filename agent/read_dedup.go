@@ -211,6 +211,9 @@ func tryBuildUnchangedReadNotice(
 	pending := make(map[string]pendingKind)
 	lastMatchedIdx := -1
 	var latestWasNotice bool
+	// Match only the model-visible window, including the request just before
+	// its earliest result. Never resolve paths from an entire long session.
+	visible = projectReadTail(visible, max(0, len(visible)-unchangedReadRecencyWindowMsgs-1))
 	for msgIdx, msg := range visible {
 		for _, b := range msg.Content {
 			switch {
@@ -239,10 +242,11 @@ func tryBuildUnchangedReadNotice(
 				if b.IsError || strings.TrimSpace(b.Text) == "" {
 					continue
 				}
+				notice := strings.HasPrefix(b.Text, unchangedReadNoticePrefix) || strings.HasPrefix(b.Text, readOverlapPrefix)
 				if kind == pendingRead {
-					latestWasNotice = strings.HasPrefix(b.Text, unchangedReadNoticePrefix)
+					latestWasNotice = notice
 				}
-				if !strings.HasPrefix(b.Text, unchangedReadNoticePrefix) && !strings.HasPrefix(b.Text, "[tool output pruned:") {
+				if !notice && !strings.HasPrefix(b.Text, "[tool output pruned:") {
 					if kind == pendingIndexAnyPath && !codeIndexOutputMatchesTarget(worktreeDir, targetKey, b.Text) {
 						continue
 					}
