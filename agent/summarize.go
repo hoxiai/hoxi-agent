@@ -14,9 +14,9 @@ import (
 var errSummaryTruncated = errors.New("summarization truncated at output token limit")
 
 const compactionSystemPrompt = `You are a senior software engineering context compaction engine.
-Distill the provided conversation transcript into a dense, lossless technical checkpoint in Markdown so work can continue seamlessly without prior raw messages.
+Write a concise Markdown handoff, aiming for under 1200 tokens and much shorter for small segments. Group related files and checks. Do not repeat code, logs, or the conversation.
 
-Preserve verbatim:
+Preserve the following facts, quoting exact identifiers, constraints and unresolved errors:
 1. Core user goal, active requirements, and explicit constraints/preferences.
 2. Exact file paths read, created, or modified, plus key function/type symbols and architectural invariants.
 3. Completed milestones, verified test/build results, and any errors encountered + how they were resolved.
@@ -34,6 +34,10 @@ func (e *Engine) Summarize(ctx context.Context, providerID, modelID, transcript 
 }
 
 func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, transcript string, record func(TokenUsage)) (string, error) {
+	return e.summarizeTranscript(ctx, providerID, modelID, transcript, record, nil)
+}
+
+func (e *Engine) summarizeTranscript(ctx context.Context, providerID, modelID, transcript string, record func(TokenUsage), auto *turnCompaction) (string, error) {
 	if e.stream == nil {
 		return "", fmt.Errorf("native stream client is not configured")
 	}
@@ -78,6 +82,7 @@ func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, tr
 	calls := 0
 	for pass := 0; pass < 8; pass++ {
 		pending := splitSummaryTranscript(transcript, chunkBytes)
+		offset := 0
 		var summaries []string
 		for len(pending) > 0 {
 			if err := ctx.Err(); err != nil {
@@ -87,14 +92,36 @@ func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, tr
 				return "", fmt.Errorf("summarization exceeds %d requests; original context retained", maxSummaryCalls)
 			}
 			chunk := pending[0]
-			summary, err := e.summarizeChunkWithFallback(ctx, &target, &drv, maxOut, chunk, record)
-			calls++
+			key, summary, split := auto.lookup(target, pass, offset, chunk)
+			var err error
+			if split {
+				err = errSummaryTruncated
+			} else if summary == "" {
+				summary, err = e.summarizeChunkWithFallback(ctx, &target, &drv, maxOut, chunk, record, auto)
+				calls++
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				if err == nil && target.Protocol == key.protocol {
+					auto.remember(key, summary)
+				}
+			}
 			if err != nil {
-				// Overflowing or truncated segments are re-split instead of failing, so
-				// checkpoints already paid for in earlier segments are kept.
-				if ctx.Err() == nil && len(chunk) > minAdaptiveChunkBytes && (isContextOverflowError(err) || errors.Is(err, errSummaryTruncated)) {
-					// Earlier segments already have complete checkpoints. Resize only
-					// the rejected segment and the source that still follows it.
+				// An output cutoff says nothing about the input window. Bisect only
+				// this segment; neither its siblings nor the merge inherit that size.
+				if len(chunk) > minAdaptiveChunkBytes && errors.Is(err, errSummaryTruncated) {
+					if !split && target.Protocol == key.protocol {
+						auto.remember(key, "")
+					}
+					mid := len(utf8Prefix(chunk, len(chunk)/2))
+					if nl := strings.LastIndexByte(chunk[:mid], '\n'); nl >= mid*3/4 {
+						mid = nl + 1
+					}
+					pending = append([]string{chunk[:mid], chunk[mid:]}, pending[1:]...)
+					continue
+				}
+				// Only a real input overflow teaches us a smaller endpoint limit.
+				if len(chunk) > minAdaptiveChunkBytes && isContextOverflowError(err) {
 					chunkBytes = max(minAdaptiveChunkBytes, len(chunk)/2)
 					pending = splitSummaryTranscript(strings.Join(pending, ""), chunkBytes)
 					continue
@@ -105,6 +132,7 @@ func (e *Engine) SummarizeWithUsage(ctx context.Context, providerID, modelID, tr
 				return summary, nil
 			}
 			summaries = append(summaries, summary)
+			offset += len(chunk)
 			pending = pending[1:]
 		}
 		var checkpoints strings.Builder
@@ -127,8 +155,9 @@ func (e *Engine) summarizeChunkWithFallback(
 	maxOut int,
 	chunk string,
 	record func(TokenUsage),
+	auto *turnCompaction,
 ) (string, error) {
-	summary, err := e.summarizeChunk(ctx, *target, *drv, maxOut, chunk, record)
+	summary, err := e.summarizeChunk(ctx, *target, *drv, maxOut, chunk, record, auto)
 	if err != nil && target.FallbackOpenAI && ctx.Err() == nil && isUnsupportedPromotedProtocolEndpoint(target.Protocol, err) {
 		target.Protocol = llm.ProtocolOpenAI
 		target.FallbackOpenAI = false
@@ -137,7 +166,7 @@ func (e *Engine) summarizeChunkWithFallback(
 			return "", drvErr
 		}
 		*drv = fallbackDrv
-		return e.summarizeChunk(ctx, *target, *drv, maxOut, chunk, record)
+		return e.summarizeChunk(ctx, *target, *drv, maxOut, chunk, record, auto)
 	}
 	return summary, err
 }
@@ -175,12 +204,25 @@ func summarizeEffortForTarget(target llm.StreamTarget) string {
 	return "low"
 }
 
-func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, drv ModelDriver, maxOut int, transcript string, record func(TokenUsage)) (string, error) {
+func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, drv ModelDriver, maxOut int, transcript string, record func(TokenUsage), auto *turnCompaction) (string, error) {
+	limited := auto != nil && auto.remainingOutput() < maxOut
+	if limited {
+		maxOut = auto.remainingOutput()
+		if maxOut <= 0 {
+			return "", errCompactionBudget
+		}
+	}
+	// Manual summaries retain their normal quality setting. Only automatic
+	// handoffs share a latency budget with the user's next interactive step.
+	effort := summarizeEffortForTarget(target)
+	if auto != nil && effort == "medium" {
+		effort = "low"
+	}
 	httpReq, err := drv.BuildRequest(ModelRequest{
 		Target:    target,
 		System:    compactionSystemPrompt,
 		MaxTokens: maxOut,
-		Effort:    summarizeEffortForTarget(target),
+		Effort:    effort,
 		Messages: []Message{{
 			Role: RoleUser,
 			Content: []ContentBlock{{
@@ -193,12 +235,16 @@ func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, dr
 		return "", err
 	}
 	openStarted := time.Now()
+	if err := auto.beforeRequest(ctx); err != nil {
+		return "", err
+	}
 	resp, err := e.stream.OpenStream(ctx, httpReq)
 	headerLatency := time.Since(openStarted)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	defer auto.reserveOutput(target, maxOut)()
 
 	var out strings.Builder
 	var finishReason string
@@ -223,6 +269,9 @@ func (e *Engine) summarizeChunk(ctx context.Context, target llm.StreamTarget, dr
 	}
 	e.reportStreamOutcome(ctx, target, headerLatency, nil)
 	if isTruncatedFinishReason(finishReason) {
+		if limited {
+			return "", errCompactionBudget // don't memoize a temporary limit as a split
+		}
 		return "", fmt.Errorf("%w (%s)", errSummaryTruncated, finishReason)
 	}
 	summary := strings.TrimSpace(out.String())
@@ -278,9 +327,29 @@ func (e *Engine) compactContextOverflowWithInPlace(
 	inPlace *inPlaceCompactionContext,
 	emit func(EngineEvent), worktreeDir string,
 ) ([]Message, *compactionCheckpointInfo, bool) {
-	if len(msgs) == 0 {
+	a := &turnCompaction{engine: e, worktree: worktreeDir, emit: emit}
+	return a.compact(ctx, providerID, modelID, msgs, historyLen, currentStep, inPlace)
+}
+
+func (a *turnCompaction) compact(
+	parent context.Context, providerID, modelID string, msgs []Message, historyLen, currentStep int, inPlace *inPlaceCompactionContext,
+) ([]Message, *compactionCheckpointInfo, bool) {
+	if len(msgs) == 0 || parent.Err() != nil || a.exhausted() || hasPendingSteer(a.steer) {
 		return nil, nil, false
 	}
+	e := a.engine
+	start, priorCalls := time.Now(), a.calls
+	a.step = currentStep
+	ctx, cancel := context.WithTimeout(parent, maxAutoSummaryTime-a.spent)
+	_, stop := watchSteerCancel(ctx, a.steer, cancel)
+	defer func() {
+		stop()
+		cancel()
+		a.spent += time.Since(start)
+		if a.calls != priorCalls {
+			a.progress(0)
+		}
+	}()
 
 	// Identify the minimal trailing anchor to keep intact: either the current
 	// user prompt slice (at step 1), the final user message, or the final
@@ -290,34 +359,39 @@ func (e *Engine) compactContextOverflowWithInPlace(
 
 	if tailStart >= 2 {
 		record := func(u TokenUsage) {
-			if emit != nil {
-				emit(EngineEvent{Kind: EngineSummaryUsage, Step: currentStep, Usage: &u})
+			a.output += max(0, u.Output) + max(0, u.Reasoning)
+			if a.emit != nil {
+				a.emit(EngineEvent{Kind: EngineSummaryUsage, Step: currentStep, Usage: &u})
 			}
 		}
 		var trimmedSummary string
 		if inPlace != nil && inPlace.eligible() {
-			if summary, ok := e.tryInPlaceCompaction(ctx, inPlace, msgs, msgs[tailStart:], record); ok {
+			attempt := *inPlace
+			attempt.budget = a
+			if summary, ok := e.tryInPlaceCompaction(ctx, &attempt, msgs, msgs[tailStart:], record); ok {
 				trimmedSummary = strings.TrimSpace(summary)
 			} else if ctx.Err() != nil {
 				return nil, nil, false
 			}
 		}
-		if trimmedSummary == "" {
-			transcript := renderOverflowTranscript(prepareSummaryMessages(msgs[:tailStart], worktreeDir))
+		if trimmedSummary == "" && ctx.Err() == nil && !a.exhausted() {
+			transcript := renderOverflowTranscript(projectReadOverlaps(prepareSummaryMessages(msgs[:tailStart], a.worktree)))
 			p, m := e.overflowSummaryModel(providerID, modelID)
 			if transcript != "" {
-				summary, err := e.SummarizeWithUsage(ctx, p, m, transcript, record)
-				if err != nil && ctx.Err() == nil && (p != providerID || m != modelID) {
+				a.acquireResume()
+				defer func() { a.releaseResume(trimmedSummary != "") }()
+				summary, err := e.summarizeTranscript(ctx, p, m, transcript, record, a)
+				if err != nil && ctx.Err() == nil && !a.exhausted() && !hasPendingSteer(a.steer) && (p != providerID || m != modelID) {
 					p, m = providerID, modelID
-					summary, err = e.SummarizeWithUsage(ctx, p, m, transcript, record)
+					summary, err = e.summarizeTranscript(ctx, p, m, transcript, record, a)
 				}
-				if err == nil {
+				if err == nil && ctx.Err() == nil {
 					trimmedSummary = strings.TrimSpace(summary)
 					providerID, modelID = p, m
 				}
 			}
 		}
-		if trimmedSummary != "" {
+		if trimmedSummary != "" && ctx.Err() == nil {
 			checkpoint := Message{
 				Role: RoleUser,
 				Content: []ContentBlock{{

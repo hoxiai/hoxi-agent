@@ -93,6 +93,7 @@ type Engine struct {
 	noFastMode           sync.Map
 	turnContextMu        sync.Mutex
 	turnContextMap       map[string]turnContextSnapshot
+	summaryResumes       [maxResumeSessions]*summaryResume
 	subtaskMu            sync.RWMutex
 	subtaskSem           chan struct{}
 }
@@ -307,6 +308,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	var totalRetryWait time.Duration
 	pendingSteerResume := false
 	watchSteer := activeSteerWatchSource(req)
+	compaction := &turnCompaction{engine: e, worktree: req.WorktreeDir, steer: watchSteer, emit: emit}
+	if req.SubtaskDepth == 0 {
+		compaction.session, compaction.cacheKey = strings.TrimSpace(req.SessionID), effectiveCacheKey
+	}
 	steerState := steerTurnState{
 		req: &req, execReq: &execReq, origMode: &origMode, effectiveMode: &effectiveMode,
 		callerSystem: &callerSystem, target: &target, drv: &drv, systemPrompt: &systemPrompt,
@@ -356,6 +361,7 @@ stepLoop:
 		}
 		fullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
 		budgetState := e.manageStepContextBudget(ctx, stepContextBudgetInput{
+			compaction:      compaction,
 			drv:             drv,
 			target:          target,
 			req:             req,
@@ -404,6 +410,28 @@ stepLoop:
 		httpReq, err := buildStepReq()
 		if err != nil {
 			return err
+		}
+
+		// Both the HTTP response and an SSE error can signal the same overflow.
+		// Rebuild only after a complete checkpoint; otherwise preserve the
+		// original provider error unless the user cancelled or steered.
+		recoverOverflow := func() (bool, error) {
+			compacted, cpInfo, ok := compaction.compact(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, nil)
+			if !ok {
+				return false, ctx.Err()
+			}
+			overflowCompactions++
+			historyLen = 0
+			tokenTracker.ResetAfterCompaction()
+			loopGuard.ResetOnCompaction()
+			if autoScaledSteps {
+				maxSteps += compactionRecoveryStepBonus(step)
+			}
+			cpInfo.report(step, req.SubtaskDepth, false, emit)
+			msgs = compacted
+			rebuilt, err := buildStepReq()
+			httpReq = rebuilt
+			return true, err
 		}
 
 		var streamed stepStreamResult
@@ -499,22 +527,15 @@ stepLoop:
 					continue
 				}
 				if overflowCompactions < maxReactiveOverflowCompactions && ctx.Err() == nil && isContextOverflowError(openErr) {
-					if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, nil, emit, req.WorktreeDir); ok {
-						overflowCompactions++
-						historyLen = 0
-						tokenTracker.ResetAfterCompaction()
-						loopGuard.ResetOnCompaction()
-						if autoScaledSteps {
-							maxSteps += compactionRecoveryStepBonus(step)
-						}
-						cpInfo.report(step, req.SubtaskDepth, false, emit)
-						msgs = compacted
-						httpReq, err = buildStepReq()
-						if err != nil {
-							return err
-						}
+					if recovered, err := recoverOverflow(); err != nil {
+						return err
+					} else if recovered {
 						attempt = -1
 						continue
+					}
+					if hasPendingSteer(watchSteer) {
+						interruptedBySteer = true
+						break
 					}
 				}
 				if ctx.Err() == nil {
@@ -602,22 +623,15 @@ stepLoop:
 				continue
 			}
 			if !streamed.emittedVisible && overflowCompactions < maxReactiveOverflowCompactions && ctx.Err() == nil && isContextOverflowError(parseErr) {
-				if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(ctx, target.ProviderID, target.ModelID, msgs, historyLen, step, nil, emit, req.WorktreeDir); ok {
-					overflowCompactions++
-					historyLen = 0
-					tokenTracker.ResetAfterCompaction()
-					loopGuard.ResetOnCompaction()
-					if autoScaledSteps {
-						maxSteps += compactionRecoveryStepBonus(step)
-					}
-					cpInfo.report(step, req.SubtaskDepth, false, emit)
-					msgs = compacted
-					httpReq, err = buildStepReq()
-					if err != nil {
-						return err
-					}
+				if recovered, err := recoverOverflow(); err != nil {
+					return err
+				} else if recovered {
 					attempt = -1
 					continue
+				}
+				if hasPendingSteer(watchSteer) {
+					interruptedBySteer = true
+					break
 				}
 			}
 			// Safe automatic retry boundary: retry before any visible text is

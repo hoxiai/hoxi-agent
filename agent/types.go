@@ -337,6 +337,7 @@ const (
 	EngineTurnUsage              EngineEventKind = "turn_usage"
 	EngineTurnFinish             EngineEventKind = "turn_finish"
 	EngineContextCompacted       EngineEventKind = "context_compacted"
+	EngineCompactionProgress     EngineEventKind = "compaction_progress"
 	EngineRulesBudget            EngineEventKind = "rules_budget"
 	EngineModePromoted           EngineEventKind = "mode_promoted"
 	EngineStepRetry              EngineEventKind = "step_retry"

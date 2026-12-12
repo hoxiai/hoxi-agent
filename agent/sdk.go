@@ -238,8 +238,7 @@ func (e *Engine) assembleSystemPromptParts(req TurnRequest, callerSystem, driver
 	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
 }
 
-// ForgetSession removes cached cross-turn context calibration/prefix snapshots
-// associated with sessionID.
+// ForgetSession removes cross-turn calibration and interrupted checkpoints.
 func (e *Engine) ForgetSession(sessionID string) {
 	sid := strings.TrimSpace(sessionID)
 	if e == nil || sid == "" {
@@ -247,6 +246,11 @@ func (e *Engine) ForgetSession(sessionID string) {
 	}
 	prefix := sid + "\x00"
 	e.turnContextMu.Lock()
+	for i, r := range e.summaryResumes {
+		if r != nil && r.session == sid {
+			e.summaryResumes[i] = nil
+		}
+	}
 	for k, v := range e.turnContextMap {
 		if strings.HasPrefix(k, prefix) || v.sessionID == sid {
 			delete(e.turnContextMap, k)

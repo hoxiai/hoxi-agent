@@ -21,7 +21,7 @@ This conversation is approaching the context budget and is being compacted into 
 
 ` + scope + `Do NOT call any tools. Respond with plain Markdown only.
 
-Produce a dense, lossless technical checkpoint preserving verbatim:
+Produce a concise technical checkpoint (aim for under 1200 tokens). Group related files and checks; do not repeat code or logs. Preserve exact identifiers and constraints:
 1. Core user goal, active requirements, and explicit constraints/preferences.
 2. Exact file paths read, created, or modified, plus key function/type symbols and architectural invariants.
 3. Completed milestones, verified test/build results, and any errors encountered + how they were resolved.
@@ -59,6 +59,7 @@ func retainedTailAnchor(tail []Message) (role, quote string) {
 // proactive compaction can request a handoff summary in-place, reusing the
 // provider's warm KV-cache prefix instead of re-sending an uncached transcript.
 type inPlaceCompactionContext struct {
+	budget         *turnCompaction
 	Driver         ModelDriver
 	Target         llm.StreamTarget
 	SessionID      string
@@ -136,6 +137,10 @@ func (e *Engine) tryInPlaceCompaction(
 		return "", false
 	}
 	compactionMsgs := buildInPlaceCompactionMessages(sourceMsgs, tail)
+	maxTokens := inPlace.MaxTokens
+	if inPlace.budget != nil {
+		maxTokens = min(maxTokens, inPlace.budget.remainingOutput())
+	}
 	buildReq := func(disableTools bool) (llm.StreamHTTPRequest, error) {
 		return inPlace.Driver.BuildRequest(ModelRequest{
 			SessionID:    inPlace.SessionID,
@@ -146,14 +151,14 @@ func (e *Engine) tryInPlaceCompaction(
 			Messages:     compactionMsgs,
 			Tools:        inPlace.Tools,
 			DisableTools: disableTools,
-			MaxTokens:    inPlace.MaxTokens,
+			MaxTokens:    maxTokens,
 			Effort:       inPlace.Effort,
 			FastMode:     inPlace.FastMode,
 		})
 	}
 	disableTools := len(inPlace.Tools) > 0
 	httpReq, err := buildReq(disableTools)
-	if err != nil {
+	if err != nil || inPlace.budget.beforeRequest(ctx) != nil {
 		return "", false
 	}
 	openStarted := time.Now()
@@ -161,7 +166,7 @@ func (e *Engine) tryInPlaceCompaction(
 	if err != nil && disableTools && isUnsupportedToolChoiceError(err) {
 		// Some third-party relays reject tool_choice="none"; retry once with the
 		// exact same Tools prefix and prompt-only tool prohibition to keep warm cache.
-		if fallbackReq, fErr := buildReq(false); fErr == nil {
+		if fallbackReq, fErr := buildReq(false); fErr == nil && inPlace.budget.beforeRequest(ctx) == nil {
 			openStarted = time.Now()
 			resp, err = e.openTurnStream(ctx, fallbackReq, inPlace.TurnState)
 		}
@@ -171,6 +176,7 @@ func (e *Engine) tryInPlaceCompaction(
 		return "", false
 	}
 	defer resp.Body.Close()
+	defer inPlace.budget.reserveOutput(inPlace.Target, maxTokens)()
 
 	var out strings.Builder
 	var finishReason string

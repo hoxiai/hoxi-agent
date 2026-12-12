@@ -45,6 +45,7 @@ type stepContextState struct {
 }
 
 type stepContextBudgetInput struct {
+	compaction      *turnCompaction
 	drv             ModelDriver
 	target          llm.StreamTarget
 	req             TurnRequest
@@ -262,7 +263,7 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 			MeasuredTokens: inPlaceTokens,
 			TurnState:      in.turnState,
 		}
-		if compacted, cpInfo, ok := e.compactContextOverflowWithInPlace(
+		if compacted, cpInfo, ok := in.compaction.compact(
 			ctx,
 			in.target.ProviderID,
 			in.target.ModelID,
@@ -270,8 +271,6 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 			state.historyLen,
 			in.step,
 			inPlace,
-			in.emit,
-			in.req.WorktreeDir,
 		); ok {
 			state.proactiveCompactions++
 			state.historyLen = 0
@@ -284,7 +283,9 @@ func (e *Engine) manageStepContextBudget(ctx context.Context, in stepContextBudg
 			state.msgs = compacted
 			return state
 		}
-		if ctx.Err() == nil {
+		// Steering is a control boundary, not a failed provider. Let the loop
+		// drain it before attempting compaction against the updated request.
+		if ctx.Err() == nil && !hasPendingSteer(in.compaction.steer) {
 			state.proactiveCompactionFailures++
 			// If pruning was deferred expecting compaction to reclaim space and
 			// compaction failed, fall back to emergency pruning before sending.
