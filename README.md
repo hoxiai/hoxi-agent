@@ -96,6 +96,8 @@ return engine.RunTurn(ctx, turn)
 
 The eight optional names are `hoxi_browser`, `hoxi_computer`, `hoxi_data`, `hoxi_image`, `hoxi_schedule`, `hoxi_speech`, `hoxi_tools` and `hoxi_video`. Omitting the setter preserves the existing preset; calling it with `nil` or an empty slice disables them all. Unknown names return an error and disable the optional tools. The restriction does not grant permissions or register missing implementations. It applies to eager schemas, on-demand discovery, direct and proxied execution, and child turns. A project cannot expand it. Keep `PermissionHook` and live availability checks in `HostInvoke` for revocations during a turn. For a minimal registry without the coding preset, use `NewCustomEngine` instead.
 
+For non-coding workflows, `turn.SetWorkflowGuidance(text)` supplies trusted host instructions instead of coding tips and omits `hoxi_code_index` from the advertised catalog for the turn and its subtasks. Read-only subtasks still get read-only guidance. Pass an empty string to restore the default. This is a presentation choice, not authorization: keep tool restrictions and permission checks in place. No application-specific prompt tags are needed.
+
 ## Optional client-side video understanding
 
 For the official OpenAI Responses API and `gpt-6.3-astra`, check `target.SupportsClientVideoRead()` and pass trusted clips as `agent.ContentClientVideo` blocks in `TurnRequest.UserBlocks` (`Data` is standard base64, not a URL; set `MimeType` and `Filename`). This is analysis, not video generation. It requires local `ffmpeg` and `ffprobe` with `fd:` support on `PATH`.

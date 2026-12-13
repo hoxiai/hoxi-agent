@@ -330,8 +330,8 @@ func toolSpecsContain(specs []ToolSpec, name string) bool {
 	return false
 }
 
-func (c *hostToolCatalog) configureAppScope(callerSystem string) {
-	c.omitCodeIndex = isPackagedAppSession(callerSystem)
+func (c *hostToolCatalog) configureTurnScope(callerSystem string, workflow bool) {
+	c.omitCodeIndex = workflow
 	c.omitPlanConsent = isExternalCollabSession(callerSystem)
 	c.omitQuestions = isExternalCollabSession(callerSystem) && !isPMCollabSession(callerSystem)
 }

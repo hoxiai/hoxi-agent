@@ -345,6 +345,7 @@ func (e *Engine) runSubtask(
 	}
 	childReq := TurnRequest{
 		allowedHostTools:     parent.allowedHostTools,
+		workflowGuidance:     parent.workflowGuidance,
 		SessionID:            parent.SessionID,
 		CacheKey:             childCacheKey,
 		WorktreeDir:          parent.WorktreeDir,

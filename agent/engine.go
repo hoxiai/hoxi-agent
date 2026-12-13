@@ -28,6 +28,7 @@ var defaultStepRetryDelays = []time.Duration{
 // TurnRequest configures a single agentic turn (potentially multi-step tool loop).
 type TurnRequest struct {
 	allowedHostTools        hostToolScope
+	workflowGuidance        string
 	relaxedScreenshotBudget bool
 	commandLogs             *turnCommandLogs
 	writeSubtaskGuard       *writeSubtaskRelayGuard
@@ -213,7 +214,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	catalog := newHostToolCatalog(cfgDoc)
 	catalog.allowed = req.allowedHostTools
 	catalog.configureMCP(req.WorktreeDir, cfgDoc, req.MCPConfig, req.History)
-	catalog.configureAppScope(callerSystem)
+	catalog.configureTurnScope(callerSystem, req.workflowGuidance != "")
 	catalog.configureModelTools(target, req.History, cfgDoc)
 	if hasPriorSnap {
 		catalog.preserveWarmTools(priorSnap, e.now(), cfgDoc)

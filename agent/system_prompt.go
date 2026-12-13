@@ -50,18 +50,6 @@ const writeSubtaskGuidanceCore = `<native_agent_guidelines>
 %s
 </hoxi_tool_safety>`
 
-const nativePackagedAppGuidanceCore = `<native_agent_guidelines>
-- Operate as an application workflow assistant, not a codebase auditor: invoke the active app's attached MCP tools (via mcp_list_tools and mcp_call_tool) or bundled CLI commands on PATH directly.
-- Do NOT browse, glob, grep, or read the app package's internal source files (.js, .mjs, .ts, .py, .go, service/, ui/, etc.) to figure out how the app works, and do NOT run internal package scripts directly via bash when MCP tools or bundled CLI commands exist. If a tool call fails, inspect its error message or schema (via mcp_list_tools or --help) instead of reading app source code, unless the user explicitly asks to debug the app itself.
-- Whenever required inputs, assets, presets, or workflow branches are missing or ambiguous, call the question tool to present structured choices (with custom input enabled when needed) so the user can select a flow or provide missing details before execution—never guess silently or read internal scripts to work around missing inputs.
-- Track multi-step tasks with todowrite so progress stays visible; only use read/write/edit on the user's own workspace files and inputs/outputs (never on app package internals).
-- Use bash run_in_background=true ONLY for long-lived servers or file watchers; run one-shot commands in the foreground.%s
-</native_agent_guidelines>
-
-<hoxi_tool_safety>
-%s
-</hoxi_tool_safety>`
-
 const readOnlySubtaskGuidance = `<native_agent_guidelines>
 - Batch independent read-only tool calls (hoxi_code_index, read, glob, grep, websearch, webfetch) together in a single response so they execute concurrently.
 - Prefer hoxi_code_index (action='search', 'context', or 'inspect' for symbol source + callers + callees + tests, or 'map' for hub files and symbols) before full-file reads on large files or scanning broadly with grep; use grep mode='files_with_matches' or 'count' first for wide searches.
@@ -84,11 +72,6 @@ const planModeConsentGuidance = `<plan_mode_protocol>
 - For pure informational questions, audits, or explanations where no changes are requested, answer directly without calling plan_consent.
 </plan_mode_protocol>`
 
-func isPackagedAppSession(callerSystem string) bool {
-	return strings.Contains(callerSystem, "<hoxi_work_app>") &&
-		!strings.Contains(callerSystem, "<hoxi_work_app_dev_mode>")
-}
-
 func isPMCollabSession(callerSystem string) bool {
 	return strings.Contains(callerSystem, "<untrusted_pm_request>")
 }
@@ -100,20 +83,19 @@ func isExternalCollabSession(callerSystem string) bool {
 }
 
 func buildNativeGuidanceBlock(effectiveMode string, subtaskDepth int, cfgDoc map[string]any) string {
-	return buildNativeGuidanceBlockForSession(effectiveMode, subtaskDepth, cfgDoc, false)
+	return buildNativeGuidanceBlockForTarget(effectiveMode, subtaskDepth, cfgDoc, true)
 }
 
-func buildNativeGuidanceBlockForSession(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, packagedApp bool) string {
-	return buildNativeGuidanceBlockForTarget(effectiveMode, subtaskDepth, cfgDoc, packagedApp, true)
+func buildNativeGuidanceBlockForTarget(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) string {
+	return nativeGuidanceForTools(effectiveMode, subtaskDepth, cfgDoc, "", preferApplyPatch, hostToolScope(nil).buildNames(nil, subtaskDepth))
 }
 
-func buildNativeGuidanceBlockForTarget(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, packagedApp, preferApplyPatch bool) string {
-	return nativeGuidanceForTools(effectiveMode, subtaskDepth, cfgDoc, packagedApp, preferApplyPatch, hostToolScope(nil).buildNames(nil, subtaskDepth))
-}
-
-func nativeGuidanceForTools(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, packagedApp, preferApplyPatch bool, names []string) string {
+func nativeGuidanceForTools(effectiveMode string, subtaskDepth int, cfgDoc map[string]any, workflow string, preferApplyPatch bool, names []string) string {
 	planMode := strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")
 	if subtaskDepth > 0 && planMode {
+		if workflow != "" {
+			return "<native_agent_guidelines>\n- Report findings only. Do not change files or execute the parent's workflow.\n</native_agent_guidelines>\n\n<hoxi_tool_safety>\n" + hoxiUntrustedDataSafetyRule + "\n</hoxi_tool_safety>"
+		}
 		return readOnlySubtaskGuidance
 	}
 	eager := isEagerHostToolLoading(cfgDoc)
@@ -129,8 +111,8 @@ func nativeGuidanceForTools(effectiveMode string, subtaskDepth int, cfgDoc map[s
 	} else if len(names) != 0 {
 		hostHint = "\n- In Build mode, optional host tools (" + strings.Join(names, ", ") + ") are loaded on demand: call load_host_tool with the tool name first to expose its parameters, then invoke it via call_host_tool(name, args)."
 	}
-	if packagedApp && subtaskDepth == 0 {
-		return strings.Replace(strings.Replace(nativePackagedAppGuidanceCore, "%s", hostHint, 1), "%s", safety, 1)
+	if workflow != "" {
+		return "<native_agent_guidelines>\n" + workflow + hostHint + "\n</native_agent_guidelines>\n\n<hoxi_tool_safety>\n" + safety + "\n</hoxi_tool_safety>"
 	}
 	editGuide, diagGuide := multiEditToolGuidance, multiEditDiagGuidance
 	if preferApplyPatch {
@@ -157,7 +139,7 @@ func buildSystemPromptWithRules(worktreeDir, callerSystem, driverPatch, effectiv
 
 func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool) (string, RulesLoadResult) {
 	names := hostToolScope(nil).buildNames(nil, subtaskDepth)
-	staticPart, dynamicTail, rulesRes := buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode, subtaskDepth, cfgDoc, preferApplyPatch, names)
+	staticPart, dynamicTail, rulesRes := buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode, subtaskDepth, cfgDoc, preferApplyPatch, names, "")
 	return appendSystemPromptSuffix(staticPart, dynamicTail), rulesRes
 }
 
@@ -168,7 +150,7 @@ func buildSystemPromptWithRulesForTarget(worktreeDir, callerSystem, driverPatch,
 // with explicit block-level cache breakpoints (Anthropic) place the static part
 // in system[0] with cache_control and the semi-dynamic tail in system[1], while
 // implicit-prefix drivers (OpenAI/Gemini) join both verbatim.
-func buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool, names []string) (staticPrompt, dynamicTail string, rulesRes RulesLoadResult) {
+func buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverPatch, effectiveMode string, subtaskDepth int, cfgDoc map[string]any, preferApplyPatch bool, names []string, workflow string) (staticPrompt, dynamicTail string, rulesRes RulesLoadResult) {
 	staticCaller := strings.TrimSpace(callerSystem)
 	var callerDynamicTail string
 	if subtaskDepth == 0 && !strings.Contains(callerSystem, "<inherited_parent_constraints>") {
@@ -183,7 +165,7 @@ func buildSystemPromptPartsWithRulesForTarget(worktreeDir, callerSystem, driverP
 		b.WriteString(strings.TrimSpace(driverPatch))
 		b.WriteString("\n\n")
 	}
-	b.WriteString(nativeGuidanceForTools(effectiveMode, subtaskDepth, cfgDoc, isPackagedAppSession(callerSystem), preferApplyPatch, names))
+	b.WriteString(nativeGuidanceForTools(effectiveMode, subtaskDepth, cfgDoc, workflow, preferApplyPatch, names))
 	b.WriteString("\n\n")
 	if !strings.Contains(callerSystem, "<environment>") {
 		if envBlock := buildEnvironmentPrompt(worktreeDir); envBlock != "" {

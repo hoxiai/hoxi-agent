@@ -222,6 +222,14 @@ func (e *Engine) prepareTurnConfigAndAgents(req *TurnRequest) (map[string]any, m
 	return cfgDoc, agentMap, nil
 }
 
+// SetWorkflowGuidance replaces the coding preset's coding tips for this turn
+// and its subtasks, and omits the code index from the advertised tools. Use
+// trusted host instructions, not user input. This is not an access control:
+// permissions, tool registration and project rules are unchanged.
+func (r *TurnRequest) SetWorkflowGuidance(guidance string) {
+	r.workflowGuidance = strings.TrimSpace(guidance)
+}
+
 func (e *Engine) assembleSystemPrompt(req TurnRequest, callerSystem, driverPatch, effectiveMode string, cfgDoc map[string]any, target llm.StreamTarget) (string, RulesLoadResult) {
 	staticPart, dynamicTail, rulesRes := e.assembleSystemPromptParts(req, callerSystem, driverPatch, effectiveMode, cfgDoc, target)
 	return appendSystemPromptSuffix(staticPart, dynamicTail), rulesRes
@@ -232,7 +240,7 @@ func (e *Engine) assembleSystemPromptParts(req TurnRequest, callerSystem, driver
 		return buildCustomSystemPrompt(req.WorktreeDir, callerSystem, driverPatch, e.includeEnvironment), "", RulesLoadResult{}
 	}
 	effectivePatch := strings.TrimSpace(driverPatch)
-	if !isPackagedAppSession(callerSystem) && !(req.SubtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")) && isOpenAIResponsesReasoningModel(target.ModelID) {
+	if req.workflowGuidance == "" && !(req.SubtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")) && isOpenAIResponsesReasoningModel(target.ModelID) {
 		effectivePatch = appendSystemPromptSuffix(effectivePatch, openAIReasoningCodingGuidance)
 	}
 	names := req.allowedHostTools.buildNames(e.registry, req.SubtaskDepth)
@@ -241,7 +249,7 @@ func (e *Engine) assembleSystemPromptParts(req TurnRequest, callerSystem, driver
 			names = nil
 		}
 	}
-	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc), names)
+	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc), names, req.workflowGuidance)
 }
 
 // ForgetSession removes cross-turn calibration and interrupted checkpoints.

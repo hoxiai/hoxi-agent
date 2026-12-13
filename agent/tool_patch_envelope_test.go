@@ -513,7 +513,7 @@ func TestEnvelopeContextSeekAndScopedAnchoring(t *testing.T) {
 
 func TestCodeIndexPromptGuidanceBeforeLargeFullFileReads(t *testing.T) {
 	for _, preferApplyPatch := range []bool{false, true} {
-		prompt := buildNativeGuidanceBlockForTarget("build", 0, nil, false, preferApplyPatch)
+		prompt := buildNativeGuidanceBlockForTarget("build", 0, nil, preferApplyPatch)
 		for _, want := range []string{"Prefer hoxi_code_index", "search", "context", "inspect", "full-file reads"} {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("preferApplyPatch=%v: expected %q in native guidance:\n%s", preferApplyPatch, want, prompt)

@@ -224,9 +224,9 @@ func TestExtractInheritedSubtaskConstraintsStripsSkillCatalogAndParentSubtaskPro
 		"Always run ./verify.sh.",
 		"</project_memory>",
 		"",
-		"<hoxi_work_store_profile>",
-		"storeId: st_1",
-		"</hoxi_work_store_profile>",
+		"<session_target>",
+		"project: example",
+		"</session_target>",
 		"",
 		"Skills provide specialized instructions and workflows for specific tasks.",
 		"<available_skills>",
@@ -242,7 +242,7 @@ func TestExtractInheritedSubtaskConstraintsStripsSkillCatalogAndParentSubtaskPro
 	for _, mustKeep := range []string{
 		"Keep build, test and workspace-check progress visible.",
 		"Always run ./verify.sh.",
-		"storeId: st_1",
+		"project: example",
 	} {
 		if !strings.Contains(inherited, mustKeep) {
 			t.Fatalf("expected general subagent constraints to keep %q, got:\n%s", mustKeep, inherited)
