@@ -168,6 +168,7 @@ func (f EventSinkFunc) Emit(evt EngineEvent) { f(evt) }
 
 // ToolContext provides execution context and injected host capabilities to tools.
 type ToolContext struct {
+	allowedHostTools        hostToolScope
 	relaxedScreenshotBudget bool
 	disablePlanConsent      bool
 	commandLogs             *turnCommandLogs

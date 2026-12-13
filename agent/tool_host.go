@@ -137,7 +137,7 @@ type hoxiImageTool struct{}
 
 func (t *hoxiImageTool) Name() string { return "hoxi_image" }
 func (t *hoxiImageTool) Description() string {
-	return "Generate or edit images: checks the active session model's native image capability first, then configured local image models, and saves outputs to disk (fall back to hoxi_tools only if unavailable)."
+	return "Generate or edit images: checks the active session model's native image capability first, then configured local image models, and saves outputs to disk."
 }
 func (t *hoxiImageTool) IsReadOnly() bool { return false }
 func (t *hoxiImageTool) Parameters() map[string]any {
@@ -163,7 +163,7 @@ type hoxiVideoTool struct{}
 
 func (t *hoxiVideoTool) Name() string { return "hoxi_video" }
 func (t *hoxiVideoTool) Description() string {
-	return "Generate text-to-video or image-to-video clips using a configured generator (Veo, Wan, Seedance, Kling, CogVideo). Omit model overrides to use the session/default generator. Not for video analysis or capability questions. Use external hoxi_tools only when requested."
+	return "Generate text-to-video or image-to-video clips using a configured generator (Veo, Wan, Seedance, Kling, CogVideo). Omit model overrides to use the session/default generator. Not for video analysis or capability questions."
 }
 func (t *hoxiVideoTool) IsReadOnly() bool { return false }
 func (t *hoxiVideoTool) Parameters() map[string]any {
@@ -190,7 +190,7 @@ type hoxiSpeechTool struct{}
 
 func (t *hoxiSpeechTool) Name() string { return "hoxi_speech" }
 func (t *hoxiSpeechTool) Description() string {
-	return "Synthesize spoken audio (TTS / voiceover) from text: checks the active session model's native audio output capability first, then configured local TTS models, and saves outputs to disk (fall back to hoxi_tools only if unavailable)."
+	return "Synthesize spoken audio (TTS / voiceover) from text: checks the active session model's native audio output capability first, then configured local TTS models, and saves outputs to disk."
 }
 func (t *hoxiSpeechTool) IsReadOnly() bool { return false }
 func (t *hoxiSpeechTool) Parameters() map[string]any {

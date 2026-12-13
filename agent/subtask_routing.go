@@ -344,6 +344,7 @@ func (e *Engine) runSubtask(
 		childRevisions = parent.FileRevisions.NewChildTracker()
 	}
 	childReq := TurnRequest{
+		allowedHostTools:     parent.allowedHostTools,
 		SessionID:            parent.SessionID,
 		CacheKey:             childCacheKey,
 		WorktreeDir:          parent.WorktreeDir,

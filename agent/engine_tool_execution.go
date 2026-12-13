@@ -123,6 +123,7 @@ func (e *Engine) executeToolCalls(
 	results := make([]ToolOutput, len(calls))
 	partIDs := make([]string, len(calls))
 	tc := ToolContext{
+		allowedHostTools:        req.allowedHostTools,
 		relaxedScreenshotBudget: req.relaxedScreenshotBudget,
 		disablePlanConsent:      req.disablePlanConsent,
 		commandLogs:             req.commandLogs,
@@ -324,6 +325,8 @@ func (e *Engine) runSingleTool(
 	var err error
 	if call.video != nil {
 		out, err = call.video.execute(toolCtx, callTC, call, permHook)
+	} else if !callTC.permitsHostCall(call) {
+		err = fmt.Errorf("host tool unavailable in this turn")
 	} else {
 		out, err = e.registry.Execute(toolCtx, callTC, call, permHook)
 	}

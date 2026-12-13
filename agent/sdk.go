@@ -235,7 +235,13 @@ func (e *Engine) assembleSystemPromptParts(req TurnRequest, callerSystem, driver
 	if !isPackagedAppSession(callerSystem) && !(req.SubtaskDepth > 0 && strings.EqualFold(strings.TrimSpace(effectiveMode), "plan")) && isOpenAIResponsesReasoningModel(target.ModelID) {
 		effectivePatch = appendSystemPromptSuffix(effectivePatch, openAIReasoningCodingGuidance)
 	}
-	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc))
+	names := req.allowedHostTools.buildNames(e.registry, req.SubtaskDepth)
+	if e.registry != nil && !isEagerHostToolLoading(cfgDoc) {
+		if _, ok := e.registry.Get("load_host_tool"); !ok {
+			names = nil
+		}
+	}
+	return buildSystemPromptPartsWithRulesForTarget(req.WorktreeDir, callerSystem, effectivePatch, effectiveMode, req.SubtaskDepth, cfgDoc, prefersApplyPatchModel(target, cfgDoc), names)
 }
 
 // ForgetSession removes cross-turn calibration and interrupted checkpoints.

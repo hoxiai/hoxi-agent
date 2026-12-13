@@ -23,6 +23,110 @@ var deferredHostTools = []string{
 	"hoxi_video",
 }
 
+// SetAllowedHostTools bounds the optional desktop tools for this turn and all
+// its subtasks. Without a call the full SDK preset remains available. Passing
+// nil or an empty slice removes every optional tool. Unknown names return an
+// error and leave the request restricted to none. The host still owns approval
+// and must check live availability when dispatching an authorized call.
+func (r *TurnRequest) SetAllowedHostTools(names []string) error {
+	allowed := make(hostToolScope, len(names))
+	for _, name := range names {
+		if !slices.Contains(deferredHostTools, name) {
+			r.allowedHostTools = hostToolScope{}
+			return fmt.Errorf("unknown optional host tool %q", name)
+		}
+		allowed[name] = true
+	}
+	r.allowedHostTools = allowed
+	return nil
+}
+
+// The scope is immutable once attached. Copying a request or switching modes
+// must never mutate the registry shared with other turns on the same engine.
+type hostToolScope map[string]bool
+
+func (s hostToolScope) permits(name, mode string, depth int) bool {
+	return (s == nil || s[name]) && !strings.EqualFold(strings.TrimSpace(mode), "plan") &&
+		(depth == 0 || name != "hoxi_schedule")
+}
+
+// The static Plan prefix describes the same Build capabilities as a turn
+// promoted by plan_consent. Actual specs and calls remain mode-gated.
+func (s hostToolScope) buildNames(reg ToolRegistry, depth int) []string {
+	names := make([]string, 0, len(deferredHostTools))
+	for _, name := range deferredHostTools {
+		if !s.permits(name, "build", depth) {
+			continue
+		}
+		if reg != nil {
+			if _, ok := reg.Get(name); !ok {
+				continue
+			}
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// Proxies have already been expanded into concrete tool calls. Check direct
+// calls and discovery before the permission hook, even for a custom registry.
+func (tc ToolContext) permitsHostCall(call ToolCall) bool {
+	name := call.Name
+	if name == "call_host_tool" && tc.allowedHostTools != nil {
+		// Valid calls have already been resolved. An unexpanded proxy must
+		// not reach a custom registry or reveal the global name list.
+		return false
+	}
+	if name == "load_host_tool" {
+		name = requestedHostTool(call.Input)
+		if name == "" {
+			return false
+		}
+	} else if !slices.Contains(deferredHostTools, name) {
+		return true
+	}
+	return tc.allowedHostTools.permits(name, tc.Mode, tc.SubtaskDepth)
+}
+
+// A resumed turn can contain a previous loader result with an entire schema.
+// Replace only that result in the turn's private message slice. Preserve call
+// IDs, signatures, actual tool results and user text; content may be shared.
+func (s hostToolScope) hideUnavailableSchemas(msgs []Message, depth int) {
+	if s == nil && depth == 0 {
+		return
+	}
+	loads := make(map[string]string)
+	for i, msg := range msgs {
+		copied := false
+		for j, b := range msg.Content {
+			if msg.Role == RoleAssistant && b.Type == ContentToolUse && b.ID != "" {
+				delete(loads, b.ID)
+				if b.Name == "load_host_tool" {
+					loads[b.ID] = requestedHostTool(b.Input)
+				}
+			}
+			if msg.Role != RoleUser || b.Type != ContentToolResult {
+				continue
+			}
+			name, ok := loads[b.ToolUseID]
+			if !ok {
+				continue
+			}
+			// Older image, video and speech loaders also recommended the
+			// gateway. Drop stale hints and let the model reload the schema.
+			stale := !s.permits("hoxi_tools", "build", depth) && strings.Contains(b.Text, "hoxi_tools")
+			if !stale && s.permits(name, "build", depth) {
+				continue
+			}
+			if !copied {
+				msgs[i].Content = slices.Clone(msg.Content)
+				copied = true
+			}
+			msgs[i].Content[j].Text = "[Previous tool schema expired. Use only the current tool catalog.]"
+		}
+	}
+}
+
 func isEagerHostToolLoading(cfg map[string]any) bool {
 	mode, _ := cfg["hostToolLoading"].(string)
 	return strings.TrimSpace(mode) == "eager"
@@ -33,18 +137,29 @@ type loadHostTool struct{ registry ToolRegistry }
 func (*loadHostTool) Name() string     { return "load_host_tool" }
 func (*loadHostTool) IsReadOnly() bool { return true }
 func (*loadHostTool) Description() string {
-	return "Load a browser, desktop-control, data-profile, scheduled-task, tools-gateway, image, speech, or video tool's full parameters and safety instructions. Then use call_host_tool."
+	return "Load an available host tool's full parameters and safety instructions. Then use call_host_tool."
 }
 func (*loadHostTool) Parameters() map[string]any {
-	return map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string", "enum": deferredHostTools}}, "required": []string{"name"}}
+	return hostToolParameters(deferredHostTools, false)
 }
+
+func hostToolParameters(names []string, call bool) map[string]any {
+	properties := map[string]any{"name": map[string]any{"type": "string", "enum": slices.Clone(names)}}
+	required := []string{"name"}
+	if call {
+		properties["args"] = map[string]any{"type": "object"}
+		required = append(required, "args")
+	}
+	return map[string]any{"type": "object", "properties": properties, "required": required}
+}
+
 func (t *loadHostTool) Execute(_ context.Context, tc ToolContext, input json.RawMessage) (ToolOutput, error) {
 	name := requestedHostTool(input)
-	if name == "" || strings.EqualFold(tc.Mode, "plan") {
+	if name == "" || !tc.allowedHostTools.permits(name, tc.Mode, tc.SubtaskDepth) {
 		return ToolOutput{}, fmt.Errorf("choose an available host tool in Build mode")
 	}
 	tool, ok := t.registry.Get(name)
-	if !ok || (tc.SubtaskDepth > 0 && name == "hoxi_schedule") {
+	if !ok {
 		return ToolOutput{}, fmt.Errorf("unavailable host tool %q", name)
 	}
 	params, err := json.Marshal(tool.Parameters())
@@ -69,6 +184,7 @@ func requestedHostTool(input json.RawMessage) string {
 }
 
 type hostToolCatalog struct {
+	allowed             hostToolScope
 	onDemand            bool
 	omitMCP             bool
 	omitCodeIndex       bool
@@ -86,19 +202,35 @@ func newHostToolCatalog(cfg map[string]any) hostToolCatalog {
 	return hostToolCatalog{onDemand: !isEagerHostToolLoading(cfg)}
 }
 
+func (c hostToolCatalog) omitsHostTool(name, mode string, depth int) bool {
+	return slices.Contains(deferredHostTools, name) && (c.onDemand || !c.allowed.permits(name, mode, depth))
+}
+
 func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolSpec {
 	var all []ToolSpec
-	if scoped, ok := reg.(turnScopedRegistry); ok {
+	if builtin, ok := reg.(*BuiltinToolRegistry); ok {
+		all = builtin.specsForTurn(mode, depth, &c)
+	} else if scoped, ok := reg.(turnScopedRegistry); ok {
 		all = scoped.SpecsForTurn(mode, depth)
 	} else {
 		all = reg.SpecsForMode(mode)
 	}
 	out := make([]ToolSpec, 0, len(all))
 	for _, spec := range all {
-		if spec.Name == "load_host_tool" && (!c.onDemand || strings.EqualFold(mode, "plan")) {
+		if spec.Name == "load_host_tool" {
+			if !c.onDemand || strings.EqualFold(strings.TrimSpace(mode), "plan") {
+				continue
+			}
+			names := c.allowed.buildNames(reg, depth)
+			if len(names) == 0 {
+				continue
+			}
+			spec.Parameters = hostToolParameters(names, false)
+			proxy := &callHostProxyTool{}
+			out = append(out, spec, ToolSpec{Name: proxy.Name(), Description: proxy.Description(), Parameters: hostToolParameters(names, true)})
 			continue
 		}
-		if c.onDemand && slices.Contains(deferredHostTools, spec.Name) {
+		if spec.Name == "call_host_tool" || c.omitsHostTool(spec.Name, mode, depth) {
 			continue
 		}
 		if c.omitMCP && (spec.Name == "mcp_list_tools" || spec.Name == "mcp_call_tool") {
@@ -129,11 +261,6 @@ func (c hostToolCatalog) specs(reg ToolRegistry, mode string, depth int) []ToolS
 			spec = hoxiCodeIndexToolSpec(false)
 		}
 		out = append(out, spec)
-		if spec.Name == "load_host_tool" {
-			out = append(out, ToolSpec{Name: "call_host_tool", Description: "Invoke a host tool using the args documented by load_host_tool.", Parameters: map[string]any{
-				"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string", "enum": deferredHostTools}, "args": map[string]any{"type": "object"}}, "required": []string{"name", "args"},
-			}})
-		}
 	}
 	if c.exposeMultiEdit && !strings.EqualFold(strings.TrimSpace(mode), "plan") && !c.omitDirectExecution {
 		if t, ok := reg.Get("multiedit"); ok {
@@ -274,15 +401,8 @@ func (*callHostProxyTool) Description() string {
 	return "Invoke a host tool using the args documented by load_host_tool."
 }
 func (*callHostProxyTool) Parameters() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"name": map[string]any{"type": "string", "enum": deferredHostTools},
-			"args": map[string]any{"type": "object"},
-		},
-		"required": []string{"name", "args"},
-	}
+	return hostToolParameters(deferredHostTools, true)
 }
 func (*callHostProxyTool) Execute(_ context.Context, _ ToolContext, _ json.RawMessage) (ToolOutput, error) {
-	return ToolOutput{}, fmt.Errorf("invalid call_host_tool arguments: pass a valid host tool name (%s) and a JSON object args (call load_host_tool first to inspect parameters)", strings.Join(deferredHostTools, ", "))
+	return ToolOutput{}, fmt.Errorf("invalid call_host_tool arguments: pass an available host tool name and a JSON object args (call load_host_tool first to inspect parameters)")
 }

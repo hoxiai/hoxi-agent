@@ -621,7 +621,7 @@ func TestSteerConfigSourceHotSwitchesModeModelAndEffort(t *testing.T) {
 
 	var promotedEvt *EngineEvent
 	eng := NewDefaultEngine(sc)
-	err := eng.RunTurn(context.Background(), TurnRequest{
+	turn := TurnRequest{
 		SessionID:   "ses_config_steer",
 		WorktreeDir: t.TempDir(),
 		Mode:        "plan",
@@ -636,7 +636,11 @@ func TestSteerConfigSourceHotSwitchesModeModelAndEffort(t *testing.T) {
 				promotedEvt = &cp
 			}
 		}),
-	})
+	}
+	if err := turn.SetAllowedHostTools([]string{"hoxi_browser"}); err != nil {
+		t.Fatal(err)
+	}
+	err := eng.RunTurn(context.Background(), turn)
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
@@ -651,6 +655,9 @@ func TestSteerConfigSourceHotSwitchesModeModelAndEffort(t *testing.T) {
 	}
 	if sc.requests[1].Target.ModelID != "model-b" || !strings.Contains(sc.requests[1].Target.BaseURL, "/openai/model-b") {
 		t.Fatalf("expected second request to switch to model-b, got target %+v", sc.requests[1].Target)
+	}
+	if body := string(sc.requests[1].Body); strings.Contains(body, "hoxi_tools") || !strings.Contains(body, "hoxi_browser") || !strings.Contains(body, "load_host_tool") {
+		t.Fatal("mode and model switch lost host capabilities")
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(sc.requests[1].Body, &payload); err != nil {

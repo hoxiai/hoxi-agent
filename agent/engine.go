@@ -27,6 +27,7 @@ var defaultStepRetryDelays = []time.Duration{
 
 // TurnRequest configures a single agentic turn (potentially multi-step tool loop).
 type TurnRequest struct {
+	allowedHostTools        hostToolScope
 	relaxedScreenshotBudget bool
 	commandLogs             *turnCommandLogs
 	writeSubtaskGuard       *writeSubtaskRelayGuard
@@ -210,6 +211,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		priorSnap, hasPriorSnap = e.loadTurnContextSnapshot(makeTurnContextCacheKey(effectiveCacheKey, target))
 	}
 	catalog := newHostToolCatalog(cfgDoc)
+	catalog.allowed = req.allowedHostTools
 	catalog.configureMCP(req.WorktreeDir, cfgDoc, req.MCPConfig, req.History)
 	catalog.configureAppScope(callerSystem)
 	catalog.configureModelTools(target, req.History, cfgDoc)
@@ -236,6 +238,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 
 	msgs := make([]Message, 0, len(req.History)+2)
 	msgs = withoutClientVideos(append(msgs, req.History...))
+	req.allowedHostTools.hideUnavailableSchemas(msgs, req.SubtaskDepth)
 	userContent := req.UserBlocks
 	if len(userContent) == 0 {
 		userContent = []ContentBlock{{Type: ContentText, Text: req.UserPrompt}}

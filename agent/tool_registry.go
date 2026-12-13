@@ -100,10 +100,19 @@ func (r *BuiltinToolRegistry) SpecsForMode(mode string) []ToolSpec {
 
 // SpecsForTurn returns sorted ToolSpec definitions filtered by mode and subtask depth.
 func (r *BuiltinToolRegistry) SpecsForTurn(mode string, subtaskDepth int) []ToolSpec {
+	return r.specsForTurn(mode, subtaskDepth, nil)
+}
+
+func (r *BuiltinToolRegistry) specsForTurn(mode string, subtaskDepth int, catalog *hostToolCatalog) []ToolSpec {
 	planMode := strings.EqualFold(strings.TrimSpace(mode), "plan")
 	r.mu.RLock()
 	names := make([]string, 0, len(r.tools))
 	for name, t := range r.tools {
+		// Do not even build deferred or unavailable parameter schemas on
+		// every turn. The loader resolves permitted ones only on demand.
+		if catalog != nil && catalog.omitsHostTool(name, mode, subtaskDepth) {
+			continue
+		}
 		// Omit legacy single-purpose code-index aliases from the per-step tool schema
 		// (hoxi_code_index supersedes them) while keeping them executable for compatibility.
 		if name == "multiedit" || name == "call_host_tool" || name == "code_search" || name == "symbol_inspect" || name == "impact_analysis" {
