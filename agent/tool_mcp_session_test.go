@@ -181,6 +181,67 @@ func TestRemoteMCPStreamableHTTPSessionReinitAndOAuth(t *testing.T) {
 	}
 }
 
+func TestRemoteMCPMixedCaseStoredAuthLookup(t *testing.T) {
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("HOXI_HOME", homeDir)
+
+	authPath := EngineAuthPath()
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(`{
+  "mcp:GoPanel-Prod": {"type":"bearer","access":"gp_mcp_mixed_case_secret"}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuth string
+	SetMCPHTTPTransportForTest(mcpRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		var rpc struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &rpc)
+		switch rpc.Method {
+		case "initialize":
+			return mcpJSONResp(http.StatusOK, map[string]string{"Mcp-Session-Id": "sid-mixed"}, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}`), nil
+		case "notifications/initialized":
+			return mcpJSONResp(http.StatusAccepted, nil, ``), nil
+		case "tools/list":
+			return mcpJSONResp(http.StatusOK, nil, `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"gopanel_host_overview","description":"Overview","inputSchema":{"type":"object"}}]}}`), nil
+		default:
+			return mcpJSONResp(http.StatusBadRequest, nil, `{}`), nil
+		}
+	}))
+	defer SetMCPHTTPTransportForTest(nil)
+
+	tc := ToolContext{
+		WorktreeDir: wsDir,
+		MCPConfig: func() map[string]any {
+			return map[string]any{
+				"mcp": map[string]any{
+					"GoPanel-Prod": map[string]any{
+						"type":    "remote",
+						"url":     "https://mixed.mcp.test/mcp",
+						"enabled": true,
+					},
+				},
+			}
+		},
+	}
+
+	out, err := (&mcpListToolsTool{}).Execute(context.Background(), tc, json.RawMessage(`{"server":"GoPanel-Prod"}`))
+	if err != nil || !strings.Contains(out.Output, "gopanel_host_overview") {
+		t.Fatalf("mixed-case mcp_list_tools failed: out=%+v err=%v", out, err)
+	}
+	if gotAuth != "Bearer gp_mcp_mixed_case_secret" {
+		t.Fatalf("expected mixed-case Bearer token to be injected, got %q", gotAuth)
+	}
+}
+
 func TestNativeMCPLocalGatewayAuthorization(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

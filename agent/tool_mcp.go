@@ -316,11 +316,7 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 		if json.Unmarshal(raw, &doc) != nil {
 			continue
 		}
-		for _, key := range []string{"mcp:" + serverName, serverName} {
-			entry, ok := doc[key]
-			if !ok || entry == nil {
-				continue
-			}
+		if entry := findStoredAuthEntry(doc, serverName); entry != nil {
 			if rev, _ := entry["revoked"].(bool); rev {
 				reason, _ := entry["revokedReason"].(string)
 				return "", fmt.Sprintf("MCP server %q OAuth credential was revoked (%s); please re-authorize in Settings", serverName, firstNonEmptyMCP(reason, "revoked"))
@@ -346,15 +342,31 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		mcpAuthPath := filepath.Join(home, ".local", "share", "opencode", "mcp-auth.json")
 		if raw, rErr := os.ReadFile(mcpAuthPath); rErr == nil && len(bytes.TrimSpace(raw)) > 0 {
-			var doc map[string]struct {
+			type legacyMCPAuthEntry struct {
 				ServerURL string `json:"serverUrl"`
 				Tokens    struct {
 					AccessToken string `json:"accessToken"`
 					ExpiresAt   int64  `json:"expiresAt"`
 				} `json:"tokens"`
 			}
+			var doc map[string]legacyMCPAuthEntry
 			if json.Unmarshal(raw, &doc) == nil {
-				if entry, ok := doc[serverName]; ok && strings.TrimSpace(entry.Tokens.AccessToken) != "" {
+				entry, ok := doc[serverName]
+				if !ok {
+					keys := make([]string, 0, len(doc))
+					for k := range doc {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						if strings.EqualFold(k, serverName) {
+							entry = doc[k]
+							ok = true
+							break
+						}
+					}
+				}
+				if ok && strings.TrimSpace(entry.Tokens.AccessToken) != "" {
 					if entry.ServerURL == "" || strings.EqualFold(strings.TrimRight(entry.ServerURL, "/"), strings.TrimRight(serverURL, "/")) {
 						if entry.Tokens.ExpiresAt > 0 && nowSec >= entry.Tokens.ExpiresAt {
 							return "", fmt.Sprintf("MCP server %q OAuth token in mcp-auth.json has expired; please re-authorize", serverName)
@@ -366,6 +378,27 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 		}
 	}
 	return "", ""
+}
+
+func findStoredAuthEntry(doc map[string]map[string]any, serverName string) map[string]any {
+	for _, key := range []string{"mcp:" + serverName, serverName} {
+		if entry, ok := doc[key]; ok && entry != nil {
+			return entry
+		}
+	}
+	keys := make([]string, 0, len(doc))
+	for k := range doc {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, target := range []string{"mcp:" + serverName, serverName} {
+		for _, k := range keys {
+			if strings.EqualFold(k, target) && doc[k] != nil {
+				return doc[k]
+			}
+		}
+	}
+	return nil
 }
 
 func int64FromAny(v any) int64 {
