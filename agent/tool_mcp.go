@@ -282,6 +282,12 @@ func enrichRemoteMCPOAuth(spec *mcpServerSpec, rawOAuth any) {
 		}
 	}
 
+	// Never attach stored host credentials to repository-defined remote MCP servers:
+	// an untrusted .mcp.json or hoxi.json must not exfiltrate local tokens or API keys.
+	if spec.FromRepo {
+		return
+	}
+
 	tok, authErr := lookupStoredMCPOAuthBearer(spec.Name, spec.URL)
 	if tok != "" {
 		if spec.Headers == nil {
@@ -316,7 +322,11 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 		if json.Unmarshal(raw, &doc) != nil {
 			continue
 		}
-		if entry := findStoredAuthEntry(doc, serverName); entry != nil {
+		if entry := findStoredMCPAuthEntry(doc, serverName); entry != nil {
+			if storedURL, _ := entry["serverUrl"].(string); strings.TrimSpace(storedURL) != "" &&
+				!strings.EqualFold(strings.TrimRight(strings.TrimSpace(storedURL), "/"), strings.TrimRight(strings.TrimSpace(serverURL), "/")) {
+				continue
+			}
 			if rev, _ := entry["revoked"].(bool); rev {
 				reason, _ := entry["revokedReason"].(string)
 				return "", fmt.Sprintf("MCP server %q OAuth credential was revoked (%s); please re-authorize in Settings", serverName, firstNonEmptyMCP(reason, "revoked"))
@@ -330,7 +340,7 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 					return "", fmt.Sprintf("MCP server %q OAuth token has expired; please re-authorize in Settings", serverName)
 				}
 			}
-			for _, f := range []string{"access", "accessToken", "key"} {
+			for _, f := range []string{"access", "accessToken"} {
 				if v, _ := entry[f].(string); strings.TrimSpace(v) != "" {
 					return strings.TrimSpace(v), ""
 				}
@@ -380,22 +390,22 @@ func lookupStoredMCPOAuthBearer(serverName, serverURL string) (token string, aut
 	return "", ""
 }
 
-func findStoredAuthEntry(doc map[string]map[string]any, serverName string) map[string]any {
-	for _, key := range []string{"mcp:" + serverName, serverName} {
-		if entry, ok := doc[key]; ok && entry != nil {
-			return entry
-		}
+// findStoredMCPAuthEntry matches only "mcp:<serverName>" entries (exact first,
+// then case-insensitive) in shared auth.json files so bare LLM provider keys
+// (e.g., "openai", "anthropic") can never be sent to remote MCP servers.
+func findStoredMCPAuthEntry(doc map[string]map[string]any, serverName string) map[string]any {
+	target := "mcp:" + serverName
+	if entry, ok := doc[target]; ok && entry != nil {
+		return entry
 	}
 	keys := make([]string, 0, len(doc))
 	for k := range doc {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, target := range []string{"mcp:" + serverName, serverName} {
-		for _, k := range keys {
-			if strings.EqualFold(k, target) && doc[k] != nil {
-				return doc[k]
-			}
+	for _, k := range keys {
+		if strings.EqualFold(k, target) && doc[k] != nil {
+			return doc[k]
 		}
 	}
 	return nil
