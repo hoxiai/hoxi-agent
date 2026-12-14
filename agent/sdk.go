@@ -90,7 +90,7 @@ func RegisterPlanningTools(r *BuiltinToolRegistry) {
 
 // RegisterCodingTools registers all generic coding & research tools without
 // any Hoxi Desktop host tools (no hoxi_browser, hoxi_computer, hoxi_image,
-// hoxi_video, hoxi_speech, hoxi_tools, hoxi_data, hoxi_schedule, hoxi_code_index,
+// hoxi_video, hoxi_speech, hoxi_music, hoxi_sound, hoxi_tools, hoxi_data, hoxi_schedule, hoxi_code_index,
 // load_host_tool, call_host_tool, plan_consent, goal_report, or skill).
 func RegisterCodingTools(r *BuiltinToolRegistry) {
 	if r == nil {

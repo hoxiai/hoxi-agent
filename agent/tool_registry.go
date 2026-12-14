@@ -49,6 +49,8 @@ func newToolRegistry() *BuiltinToolRegistry {
 	r.Register(&hoxiImageTool{})
 	r.Register(&hoxiVideoTool{})
 	r.Register(&hoxiSpeechTool{})
+	r.Register(&generatedAudioTool{name: "hoxi_music"})
+	r.Register(&generatedAudioTool{name: "hoxi_sound"})
 	r.Register(&hoxiToolsGatewayTool{})
 	r.Register(&hoxiDataProfileTool{})
 	r.Register(&hoxiScheduleTool{})

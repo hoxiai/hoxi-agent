@@ -17,10 +17,18 @@ var deferredHostTools = []string{
 	"hoxi_computer",
 	"hoxi_data",
 	"hoxi_image",
+	"hoxi_music",
 	"hoxi_schedule",
+	"hoxi_sound",
 	"hoxi_speech",
 	"hoxi_tools",
 	"hoxi_video",
+}
+
+// SupportsHostTool allows hosts to negotiate optional schemas across SDK versions.
+// It reports SDK vocabulary, not host availability or authorization.
+func (*TurnRequest) SupportsHostTool(name string) bool {
+	return slices.Contains(deferredHostTools, name)
 }
 
 // SetAllowedHostTools bounds the optional desktop tools for this turn and all

@@ -98,6 +98,7 @@ var permissionNames = map[string]bool{
 	"hoxi_code_index": true, "mcp_list_tools": true, "mcp_call_tool": true,
 	"hoxi_browser": true, "hoxi_computer": true, "hoxi_image": true, "hoxi_video": true, "hoxi_speech": true,
 	"hoxi_tools": true, "hoxi_data": true, "hoxi_schedule": true,
+	"hoxi_music": true, "hoxi_sound": true,
 }
 
 func validAction(v any) bool {
