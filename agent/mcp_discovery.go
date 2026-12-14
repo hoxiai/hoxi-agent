@@ -84,6 +84,13 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 				Name        string         `json:"name"`
 				Description string         `json:"description"`
 				InputSchema map[string]any `json:"inputSchema"`
+				Annotations *struct {
+					Title           string `json:"title,omitempty"`
+					ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+					DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+					IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+					OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+				} `json:"annotations,omitempty"`
 			} `json:"tools"`
 		}
 		if err := json.Unmarshal(rawRes, &listPayload); err != nil || listPayload.Tools == nil {
@@ -107,10 +114,20 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 			full.WriteString(line)
 			compact.WriteString(line)
 		}
+		hasAnnotations := false
 		for _, tool := range listPayload.Tools {
 			schemaBytes, _ := json.Marshal(tool.InputSchema)
-			fmt.Fprintf(&full, "- %s: %s\n  schema: %s\n", tool.Name, strings.TrimSpace(tool.Description), string(schemaBytes))
-			fmt.Fprintf(&compact, "- %s: %s\n", tool.Name, mcpToolSummaryLine(tool.Description))
+			hints := formatMCPToolAnnotationHints(tool.Annotations)
+			if hints != "" {
+				hasAnnotations = true
+			}
+			fmt.Fprintf(&full, "- %s%s: %s\n  schema: %s\n", tool.Name, hints, strings.TrimSpace(tool.Description), string(schemaBytes))
+			fmt.Fprintf(&compact, "- %s%s: %s\n", tool.Name, hints, mcpToolSummaryLine(tool.Description))
+		}
+		if hasAnnotations {
+			note := "Note: tool annotations are server-provided hints only; local approval policies remain authoritative.\n"
+			full.WriteString(note)
+			compact.WriteString(note)
 		}
 		full.WriteString("\n")
 		compact.WriteString("\n")
@@ -148,4 +165,33 @@ func mcpToolSummaryLine(desc string) string {
 		line = string(runes[:160]) + "…"
 	}
 	return line
+}
+
+func formatMCPToolAnnotationHints(ann *struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}) string {
+	if ann == nil {
+		return ""
+	}
+	var tags []string
+	if ann.ReadOnlyHint != nil && *ann.ReadOnlyHint {
+		tags = append(tags, "readOnly")
+	}
+	if ann.DestructiveHint != nil && *ann.DestructiveHint {
+		tags = append(tags, "destructive")
+	}
+	if ann.IdempotentHint != nil && *ann.IdempotentHint {
+		tags = append(tags, "idempotent")
+	}
+	if ann.OpenWorldHint != nil && *ann.OpenWorldHint {
+		tags = append(tags, "openWorld")
+	}
+	if len(tags) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(tags, ", ") + "]"
 }

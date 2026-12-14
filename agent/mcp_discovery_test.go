@@ -154,3 +154,71 @@ func TestMCPToolDiscoveryEmptyCursorAndUnknownServerHint(t *testing.T) {
 		t.Fatalf("expected unknown server error to include configured server 'catalog', got: %v", err)
 	}
 }
+
+func TestMCPToolDiscoveryAnnotationsAndRFC9457Errors(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	SetMCPHTTPTransportForTest(mcpRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc.Method {
+		case "initialize":
+			return mcpJSONResp(200, map[string]string{"Mcp-Session-Id": "sess-ann-1"}, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}`), nil
+		case "notifications/initialized":
+			return mcpJSONResp(202, nil, ""), nil
+		case "tools/list":
+			return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":2,"result":{"tools":[`+
+				`{"name":"gopanel_host_overview","description":"Read host overview","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}},`+
+				`{"name":"gopanel_trigger_pipeline","description":"Trigger pipeline","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true}}`+
+				`]}}`), nil
+		case "tools/call":
+			if rpc.Params.Name == "gopanel_trigger_pipeline" {
+				return mcpJSONResp(http.StatusForbidden, map[string]string{
+					"Content-Type":     "application/problem+json",
+					"WWW-Authenticate": `Bearer error="insufficient_scope", scope="gopanel:pipeline:run", resource_metadata="https://panel.example.test/.well-known/oauth-protected-resource"`,
+				}, `{"type":"https://gopanel.cn/problems/insufficient-scope","title":"Insufficient Scope","status":403,"detail":"Token lacks gopanel:pipeline:run","required_scope":"gopanel:pipeline:run"}`), nil
+			}
+			return mcpJSONResp(http.StatusUnauthorized, map[string]string{
+				"Content-Type":     "application/problem+json",
+				"WWW-Authenticate": `Bearer resource_metadata="https://panel.example.test/.well-known/oauth-protected-resource"`,
+			}, `{"title":"Unauthorized","status":401,"detail":"Bearer token required"}`), nil
+		default:
+			t.Fatalf("unexpected method %s", rpc.Method)
+			return nil, nil
+		}
+	}))
+	defer SetMCPHTTPTransportForTest(nil)
+
+	tc := ToolContext{WorktreeDir: t.TempDir(), MCPConfig: func() map[string]any {
+		return map[string]any{"mcp": map[string]any{"gopanel": map[string]any{"type": "remote", "url": "https://panel.example.test/mcp", "oauth": false}}}
+	}}
+
+	listOut, err := (&mcpListToolsTool{}).Execute(context.Background(), tc, json.RawMessage(`{"server":"gopanel"}`))
+	if err != nil {
+		t.Fatalf("mcp_list_tools failed: %v", err)
+	}
+	if !strings.Contains(listOut.Output, "gopanel_host_overview [readOnly, idempotent]") {
+		t.Fatalf("expected readOnly/idempotent hints in tools/list output, got:\n%s", listOut.Output)
+	}
+	if !strings.Contains(listOut.Output, "gopanel_trigger_pipeline [destructive]") {
+		t.Fatalf("expected destructive hint in tools/list output, got:\n%s", listOut.Output)
+	}
+	if !strings.Contains(listOut.Output, "local approval policies remain authoritative") {
+		t.Fatalf("expected local approval safety note in tools/list output, got:\n%s", listOut.Output)
+	}
+
+	_, err = (&mcpCallTool{}).Execute(context.Background(), tc, json.RawMessage(`{"server":"gopanel","tool":"gopanel_trigger_pipeline","arguments":{}}`))
+	if err == nil {
+		t.Fatal("expected 403 insufficient scope error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"Insufficient Scope", "required_scope=gopanel:pipeline:run", "resource_metadata=https://panel.example.test/.well-known/oauth-protected-resource"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected RFC 9457 / WWW-Authenticate detail %q in error: %s", want, msg)
+		}
+	}
+}

@@ -596,11 +596,8 @@ func sendRemoteMCPRaw(
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		detail := strings.TrimSpace(string(body))
-		if detail == "" {
-			detail = strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
-		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		detail := formatRemoteMCPErrorDetail(resp.Header, body)
 		if detail != "" {
 			detail = ": " + detail
 		}
@@ -616,7 +613,8 @@ func sendRemoteMCPRaw(
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, resp.StatusCode, resp.Header, fmt.Errorf("MCP HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		detail := formatRemoteMCPErrorDetail(resp.Header, body)
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("MCP HTTP %d: %s", resp.StatusCode, detail)
 	}
 	if isNotification || resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
