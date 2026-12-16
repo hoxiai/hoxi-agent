@@ -13,7 +13,7 @@ type mcpListToolsTool struct{}
 func (t *mcpListToolsTool) Name() string     { return "mcp_list_tools" }
 func (t *mcpListToolsTool) IsReadOnly() bool { return true }
 func (t *mcpListToolsTool) Description() string {
-	return "List configured MCP servers (remote HTTP and local stdio) and discover one page of tools and parameter schemas per server. To continue a list, pass the returned server and cursor."
+	return "Discover MCP tools. Use server + tool for one exact input schema before calling it; never guess missing arguments. Follow the returned continuation arguments (cursor for upstream pages, offset for local pages)."
 }
 func (t *mcpListToolsTool) Parameters() map[string]any {
 	return map[string]any{
@@ -21,29 +21,55 @@ func (t *mcpListToolsTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"server": map[string]any{"type": "string", "description": "Optional MCP server name filter"},
 			"cursor": map[string]any{"type": "string", "description": "Continuation cursor returned for this server"},
+			"tool":   map[string]any{"type": "string", "description": "Exact tool name within this server page, or empty to list tools"},
+			"offset": map[string]any{"type": "integer", "minimum": 0, "description": "Local continuation offset from the previous result; start at 0"},
 		},
 	}
 }
 
+type mcpDiscoveryQuery struct {
+	Server string `json:"server,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+	Tool   string `json:"tool,omitempty"`
+	Offset int    `json:"offset,omitempty"`
+}
+
+type mcpDiscoveryEntry struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Annotations *struct {
+		Title           string `json:"title,omitempty"`
+		ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+		DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+		IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+		OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+	} `json:"annotations,omitempty"`
+}
+
+const mcpAnnotationNote = "Note: tool annotations are server-provided hints only; local approval policies remain authoritative.\n"
+
 func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input json.RawMessage) (ToolOutput, error) {
-	var args struct {
-		Server string  `json:"server"`
-		Cursor *string `json:"cursor"`
-	}
+	var args mcpDiscoveryQuery
 	if len(input) > 0 {
 		if err := json.Unmarshal(input, &args); err != nil {
 			return ToolOutput{Title: t.Name()}, err
 		}
 	}
 	filter := strings.TrimSpace(args.Server)
+	args.Tool = strings.TrimSpace(args.Tool)
+	if args.Offset < 0 || (args.Tool != "" && filter == "") {
+		return ToolOutput{Title: t.Name()}, fmt.Errorf("offset must be non-negative and tool requires an MCP server")
+	}
 
 	params := map[string]any{}
-	hasCursor := args.Cursor != nil && strings.TrimSpace(*args.Cursor) != ""
-	if hasCursor {
+	if strings.TrimSpace(args.Cursor) != "" {
 		if filter == "" {
 			return ToolOutput{Title: t.Name()}, fmt.Errorf("an MCP server is required with a pagination cursor")
 		}
-		params["cursor"] = *args.Cursor
+		params["cursor"] = args.Cursor
+	} else {
+		args.Cursor = ""
 	}
 	servers, err := resolveMCPServers(tc)
 	if err != nil {
@@ -56,6 +82,9 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		}, nil
 	}
 
+	if filter == "" && args.Offset > 0 {
+		return mcpServerIndex(servers, args.Offset)
+	}
 	var full, compact strings.Builder
 	matched := 0
 	for _, srv := range servers {
@@ -79,19 +108,8 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 			continue
 		}
 		var listPayload struct {
-			NextCursor *string `json:"nextCursor"`
-			Tools      []struct {
-				Name        string         `json:"name"`
-				Description string         `json:"description"`
-				InputSchema map[string]any `json:"inputSchema"`
-				Annotations *struct {
-					Title           string `json:"title,omitempty"`
-					ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
-					DestructiveHint *bool  `json:"destructiveHint,omitempty"`
-					IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
-					OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
-				} `json:"annotations,omitempty"`
-			} `json:"tools"`
+			NextCursor string              `json:"nextCursor"`
+			Tools      []mcpDiscoveryEntry `json:"tools"`
 		}
 		if err := json.Unmarshal(rawRes, &listPayload); err != nil || listPayload.Tools == nil {
 			if filter != "" {
@@ -102,42 +120,54 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 			compact.WriteString(line)
 			continue
 		}
+		next := listPayload.NextCursor
+		if strings.TrimSpace(next) == "" {
+			next = ""
+		} else if next == args.Cursor {
+			return ToolOutput{Title: srv.Name}, fmt.Errorf("incomplete MCP tool list from %s: repeated continuation cursor", srv.Name)
+		}
+		if filter != "" {
+			args.Server = srv.Name
+			return mcpDiscoveryPage(srv, args, listPayload.Tools, next)
+		}
 		header := fmt.Sprintf("## Server: %s (%s) — %d tool(s)\n", srv.Name, srv.Type, len(listPayload.Tools))
 		full.WriteString(header)
 		compact.WriteString(header)
-		if next := listPayload.NextCursor; next != nil {
-			if hasCursor && *next == *args.Cursor {
-				return ToolOutput{Title: srv.Name}, fmt.Errorf("incomplete MCP tool list from %s: repeated continuation cursor", srv.Name)
-			}
-			continuation, _ := json.Marshal(map[string]string{"server": srv.Name, "cursor": *next})
-			line := fmt.Sprintf("More tools available. Continue with mcp_list_tools %s\n", continuation)
+		if next != "" {
+			line := mcpContinue(mcpDiscoveryQuery{Server: srv.Name, Cursor: next})
 			full.WriteString(line)
 			compact.WriteString(line)
 		}
 		hasAnnotations := false
 		for _, tool := range listPayload.Tools {
-			schemaBytes, _ := json.Marshal(tool.InputSchema)
 			hints := formatMCPToolAnnotationHints(tool.Annotations)
 			if hints != "" {
 				hasAnnotations = true
 			}
-			fmt.Fprintf(&full, "- %s%s: %s\n  schema: %s\n", tool.Name, hints, strings.TrimSpace(tool.Description), string(schemaBytes))
+			if full.Len() <= maxUnfilteredMCPListBytes {
+				full.WriteString(tool.fullEntry())
+			}
 			fmt.Fprintf(&compact, "- %s%s: %s\n", tool.Name, hints, mcpToolSummaryLine(tool.Description))
+			if compact.Len() > maxToolOutputBytes {
+				return mcpServerIndex(servers, 0)
+			}
 		}
 		if hasAnnotations {
-			note := "Note: tool annotations are server-provided hints only; local approval policies remain authoritative.\n"
-			full.WriteString(note)
-			compact.WriteString(note)
+			full.WriteString(mcpAnnotationNote)
+			compact.WriteString(mcpAnnotationNote)
 		}
 		full.WriteString("\n")
 		compact.WriteString("\n")
 	}
 	out := full.String()
-	if filter == "" && len(out) > maxUnfilteredMCPListBytes {
+	if len(out) > maxUnfilteredMCPListBytes {
 		// Every server's full schemas would be truncated mid-list (forcing a
 		// second, filtered call) and then re-billed on later steps. Return an
 		// index instead and let the model fetch schemas for the server it needs.
-		out = compact.String() + "Schemas omitted because the full listing is large. Call mcp_list_tools with {\"server\": \"<name>\"} to get parameter schemas before mcp_call_tool.\n"
+		out = compact.String() + "Schemas omitted. Call mcp_list_tools with {\"server\": \"<name>\"} or with server + tool for an exact schema before mcp_call_tool.\n"
+		if len(out) > maxToolOutputBytes {
+			return mcpServerIndex(servers, 0)
+		}
 	}
 	if matched == 0 {
 		names := make([]string, 0, len(servers))
