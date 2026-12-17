@@ -278,6 +278,7 @@ func appendSystemPromptSuffix(systemPrompt, suffix string) string {
 // global skill catalogs, or parent-only orchestration protocols.
 func extractInheritedSubtaskConstraints(parentSystem string, readOnly bool) string {
 	cleaned := stripTaggedSection(parentSystem, "<session_handoff_memory>", "</session_handoff_memory>")
+	cleaned = stripTaggedSection(cleaned, "<hoxi_identity>", "</hoxi_identity>")
 	cleaned = stripSkillCatalogSection(cleaned)
 	cleaned = stripParentOnlySubtaskGuidance(cleaned)
 	cleaned = strings.TrimSpace(cleaned)

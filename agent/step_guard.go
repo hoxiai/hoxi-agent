@@ -381,6 +381,7 @@ func (e *Engine) runGracefulFinalizeStep(
 	// final summary hits the warm prompt cache instead of triggering a full cold
 	// prefill; fall back to Tools=nil only if an upstream proxy rejects tool_choice.
 	preserveTools := len(*st.toolSpecs) > 0
+	fastMode := st.effectiveFast != nil && *st.effectiveFast
 	buildFinalizeReq := func(keepTools bool) (llm.StreamHTTPRequest, error) {
 		var tools []ToolSpec
 		if keepTools {
@@ -398,6 +399,7 @@ func (e *Engine) runGracefulFinalizeStep(
 			DisableTools: keepTools || videos.forTarget(target) != nil,
 			MaxTokens:    maxOut,
 			Effort:       *st.effectiveEffort,
+			FastMode:     fastMode,
 		})
 	}
 	httpReq, err := buildFinalizeReq(preserveTools)

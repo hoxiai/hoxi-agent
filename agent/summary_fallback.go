@@ -105,10 +105,11 @@ func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 			if isProxy {
 				continue
 			}
-			switch call.Name {
-			case "write", "apply_patch":
+			toolName := strings.ToLower(strings.TrimSpace(call.Name))
+			switch toolName {
+			case "write", "apply_patch", "edit", "multiedit":
 				if len(call.Input) > 4096 {
-					if input, ok := compactOldToolUseInput(call.Name, call.Input, 768); ok {
+					if input, ok := compactSummaryToolUseInput(toolName, call.Input, 768); ok {
 						call.Input = input
 						set(pos, call)
 					}
@@ -118,7 +119,7 @@ func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 				if len(body) < compactStaleReadMinLen {
 					continue
 				}
-				if call.Name == "read" {
+				if toolName == "read" {
 					idx := index[[2]int{i, j}]
 					if classifyReadBefore(exchanges, idx, len(msgs)) == readNotSuperseded {
 						continue
@@ -141,4 +142,72 @@ func prepareSummaryMessages(msgs []Message, worktree string) []Message {
 		}
 	}
 	return out
+}
+
+func compactSummaryToolUseInput(toolName string, raw json.RawMessage, previewBytes int) (json.RawMessage, bool) {
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	if lower != "edit" && lower != "multiedit" {
+		return compactOldToolUseInput(toolName, raw, previewBytes)
+	}
+	if len(raw) == 0 || strings.Contains(string(raw), `"_prunedInput"`) {
+		return nil, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+		return nil, false
+	}
+	summary := map[string]any{
+		"_prunedInput": fmt.Sprintf("[tool input pruned: %d chars]", len(raw)),
+	}
+	for _, key := range []string{"filePath", "path"} {
+		if s, ok := obj[key].(string); ok && strings.TrimSpace(s) != "" {
+			summary[key] = s
+		}
+	}
+	if lower == "edit" {
+		if previewBytes > 0 {
+			for _, key := range []string{"newString", "new_string", "oldString", "old_string"} {
+				if value, ok := obj[key].(string); ok && value != "" {
+					summary["preview"] = truncateToolOutput(value, previewBytes)
+					break
+				}
+			}
+		}
+	} else if edits, ok := obj["edits"].([]any); ok && len(edits) > 0 {
+		summary["editCount"] = len(edits)
+		if previewBytes > 0 {
+			var preview strings.Builder
+			for _, rawEdit := range edits {
+				ed, ok := rawEdit.(map[string]any)
+				if !ok {
+					continue
+				}
+				var snippet string
+				for _, key := range []string{"newString", "new_string", "oldString", "old_string"} {
+					if value, ok := ed[key].(string); ok && value != "" {
+						snippet = value
+						break
+					}
+				}
+				if snippet == "" {
+					continue
+				}
+				if preview.Len() > 0 {
+					preview.WriteString("\n---\n")
+				}
+				preview.WriteString(snippet)
+				if preview.Len() >= previewBytes {
+					break
+				}
+			}
+			if preview.Len() > 0 {
+				summary["preview"] = truncateToolOutput(preview.String(), previewBytes)
+			}
+		}
+	}
+	marshaled, err := json.Marshal(summary)
+	if err != nil || len(marshaled) >= len(raw)/2 {
+		return nil, false
+	}
+	return json.RawMessage(marshaled), true
 }

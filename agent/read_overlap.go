@@ -116,21 +116,41 @@ func overlapSource(call, result ContentBlock) (string, string) {
 		len(text) < minUnchangedReadDedupBytes || (call.Name != "read" && !isCodeIndexLineSourceTool(call.Name, call.Input)) {
 		return "", ""
 	}
-	path := extractReadInputPath(call.Input)
-	if path == "" || strings.Contains(text, "bytes truncated") || strings.Contains(text, "bytes omitted on line") {
+	if strings.Contains(text, "bytes truncated") || strings.Contains(text, "bytes omitted on line") {
 		return "", ""
 	}
+	path := extractReadInputPath(call.Input)
 	if call.Name != "read" {
 		header, body, ok := strings.Cut(text, "\n")
-		if !ok || !strings.HasPrefix(header, "# "+path+":") || strings.Contains(header, "[truncated]") {
+		if !ok || strings.Contains(header, "[truncated]") {
 			return "", ""
+		}
+		if path != "" {
+			if !strings.HasPrefix(header, "# "+path+":") {
+				return "", ""
+			}
+		} else {
+			path = parseCodeIndexHeaderPath(header)
 		}
 		text = body
 	}
-	if text == "" || text[0] < '1' || text[0] > '9' {
+	if path == "" || text == "" || text[0] < '1' || text[0] > '9' {
 		return "", ""
 	}
 	return path, text
+}
+
+func parseCodeIndexHeaderPath(header string) string {
+	if !strings.HasPrefix(header, "# ") {
+		return ""
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(header, "# "))
+	for i := 0; i < len(rest)-1; i++ {
+		if rest[i] == ':' && rest[i+1] >= '0' && rest[i+1] <= '9' {
+			return strings.TrimSpace(rest[:i])
+		}
+	}
+	return ""
 }
 
 // Compare the entire numbered overlap, not just its initial unchanged lines.

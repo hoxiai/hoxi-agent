@@ -243,3 +243,87 @@ func TestOpenAIAndCodexFastModeFallbackAndSubtaskSuppression(t *testing.T) {
 		t.Fatalf("expected response service_tier=priority to still parse as ServiceTier=fast, got %+v", subUsage)
 	}
 }
+
+func TestGracefulFinalizePreservesFastMode(t *testing.T) {
+	opusTarget := llm.StreamTarget{
+		ProviderID:  "anthropic",
+		ModelID:     "claude-opus-5-5",
+		BaseURL:     "https://api.anthropic.com",
+		Protocol:    llm.ProtocolAnthropic,
+		HasEndpoint: true,
+		Cost:        llm.ModelPricing{InputPerM: 4, OutputPerM: 20},
+	}
+	toolCallSSE := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":500,"output_tokens":0,"speed":"fast"}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"glob","input":{}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":\"*.go\"}"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":50,"speed":"fast"}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+	finalSSE := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":600,"output_tokens":0,"speed":"fast"}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Step budget handoff summary."}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30,"speed":"fast"}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	client := &mockFastStreamClient{
+		target: opusTarget,
+		handlers: []func(llm.StreamHTTPRequest) (*http.Response, error){
+			func(llm.StreamHTTPRequest) (*http.Response, error) { return sseHTTPResponse(toolCallSSE), nil },
+			func(llm.StreamHTTPRequest) (*http.Response, error) { return sseHTTPResponse(finalSSE), nil },
+		},
+	}
+	eng := NewDefaultEngine(client)
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_fast_finalize",
+		WorktreeDir: t.TempDir(),
+		Mode:        "build",
+		ProviderID:  "anthropic",
+		ModelID:     "claude-opus-5-5",
+		MaxSteps:    1,
+		FastMode:    true,
+		UserPrompt:  "Inspect workspace",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if len(client.calls) != 2 {
+		t.Fatalf("expected 2 calls (step 1 + graceful finalize), got %d", len(client.calls))
+	}
+	for i, req := range client.calls {
+		var body map[string]any
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			t.Fatalf("call %d unmarshal: %v", i, err)
+		}
+		if body["speed"] != "fast" {
+			t.Fatalf("call %d expected speed=fast to preserve warm cache pool, got %v", i, body["speed"])
+		}
+		if req.ExtraHeaders["anthropic-beta"] != anthropicFastModeBetaHeader {
+			t.Fatalf("call %d expected anthropic-beta=%q, got %+v", i, anthropicFastModeBetaHeader, req.ExtraHeaders)
+		}
+	}
+}

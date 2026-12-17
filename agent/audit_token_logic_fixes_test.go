@@ -276,3 +276,86 @@ func TestCompactBudgetSmallCutoffQuantizesToStride4(t *testing.T) {
 		t.Fatalf("expected msg[4] (between smallCutoff=4 and rawCutoff=5) to stay unpruned for KV-cache stability")
 	}
 }
+
+func TestPrepareSummaryMessagesCompactsOversizedEditAndMultiedit(t *testing.T) {
+	bigOld := "OLD_BLOCK_HEAD\n" + strings.Repeat("old code line\n", 260)
+	bigNew := "NEW_BLOCK_HEAD\n" + strings.Repeat("new code line\n", 260)
+	editIn, _ := json.Marshal(map[string]any{"filePath": "svc.go", "oldString": bigOld, "newString": bigNew})
+	multiIn, _ := json.Marshal(map[string]any{
+		"filePath": "multi.go",
+		"edits": []map[string]any{
+			{"oldString": bigOld, "newString": "MULTI_PREVIEW_1\n" + strings.Repeat("m1\n", 200)},
+			{"oldString": "small", "newString": "MULTI_PREVIEW_2"},
+		},
+	})
+	smallEditIn, _ := json.Marshal(map[string]any{"filePath": "tiny.go", "oldString": "a", "newString": "b"})
+	failedEditIn, _ := json.Marshal(map[string]any{"filePath": "fail.go", "oldString": bigOld, "newString": bigNew})
+
+	msgs := []Message{
+		{Role: RoleAssistant, Content: []ContentBlock{
+			{Type: ContentToolUse, ID: "e_ok", Name: "edit", Input: editIn},
+			{Type: ContentToolUse, ID: "m_ok", Name: "multiedit", Input: multiIn},
+			{Type: ContentToolUse, ID: "e_small", Name: "edit", Input: smallEditIn},
+			{Type: ContentToolUse, ID: "e_fail", Name: "edit", Input: failedEditIn},
+		}},
+		{Role: RoleUser, Content: []ContentBlock{
+			{Type: ContentToolResult, ToolUseID: "e_ok", Text: "edited svc.go"},
+			{Type: ContentToolResult, ToolUseID: "m_ok", Text: "applied 2 edits"},
+			{Type: ContentToolResult, ToolUseID: "e_small", Text: "edited tiny.go"},
+			{Type: ContentToolResult, ToolUseID: "e_fail", Text: "oldString not found", IsError: true},
+		}},
+	}
+
+	got := prepareSummaryMessages(msgs, t.TempDir())
+	uses := got[0].Content
+
+	var gotEdit map[string]any
+	if err := json.Unmarshal(uses[0].Input, &gotEdit); err != nil {
+		t.Fatalf("compacted edit input is not valid JSON: %v", err)
+	}
+	if gotEdit["filePath"] != "svc.go" || gotEdit["_prunedInput"] == nil || !strings.Contains(fmt.Sprint(gotEdit["preview"]), "NEW_BLOCK_HEAD") {
+		t.Fatalf("expected compacted edit preserving filePath and preview, got: %s", string(uses[0].Input))
+	}
+
+	var gotMulti map[string]any
+	if err := json.Unmarshal(uses[1].Input, &gotMulti); err != nil {
+		t.Fatalf("compacted multiedit input is not valid JSON: %v", err)
+	}
+	if gotMulti["filePath"] != "multi.go" || gotMulti["editCount"] != float64(2) || !strings.Contains(fmt.Sprint(gotMulti["preview"]), "MULTI_PREVIEW_1") {
+		t.Fatalf("expected compacted multiedit preserving filePath, editCount, and preview, got: %s", string(uses[1].Input))
+	}
+
+	if string(uses[2].Input) != string(smallEditIn) {
+		t.Fatalf("small completed edit must stay verbatim, got: %s", string(uses[2].Input))
+	}
+	if string(uses[3].Input) != string(failedEditIn) {
+		t.Fatalf("failed oversized edit must stay verbatim, got: %s", string(uses[3].Input))
+	}
+}
+
+func TestExtractInheritedSubtaskConstraintsStripsHoxiIdentity(t *testing.T) {
+	parent := strings.Join([]string{
+		"<hoxi_identity>",
+		"You are the AI assistant running inside Hoxi.",
+		"</hoxi_identity>",
+		"",
+		"Hoxi command execution:",
+		"Keep build, test and workspace-check progress visible.",
+		"ONLY when asked, emit a hoxi-subtasks JSON block.",
+	}, "\n")
+
+	got := extractInheritedSubtaskConstraints(parent, false)
+	if strings.Contains(got, "<hoxi_identity>") || strings.Contains(got, "AI assistant running inside Hoxi") {
+		t.Fatalf("write subagent constraints must strip <hoxi_identity>, got:\n%s", got)
+	}
+	if strings.Contains(got, "hoxi-subtasks") {
+		t.Fatalf("write subagent constraints must strip parent-only hoxi-subtasks guidance, got:\n%s", got)
+	}
+	if !strings.Contains(got, "Keep build, test and workspace-check progress visible.") {
+		t.Fatalf("write subagent constraints must keep execution guidance, got:\n%s", got)
+	}
+
+	if onlyIdentity := extractInheritedSubtaskConstraints("<hoxi_identity>\nIntro\n</hoxi_identity>", false); onlyIdentity != "" {
+		t.Fatalf("expected empty string when only <hoxi_identity> was present, got: %q", onlyIdentity)
+	}
+}

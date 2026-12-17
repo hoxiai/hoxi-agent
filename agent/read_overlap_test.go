@@ -197,3 +197,26 @@ func TestReadOverlapEngineRereadAndEdit(t *testing.T) {
 		t.Fatal("durable history must retain the unabridged second read")
 	}
 }
+
+func TestReadOverlapSymbolOnlyCodeIndex(t *testing.T) {
+	first, second := overlapExchange("a", 1, 90), overlapExchange("b", 31, 135)
+	first[0].Content[0].Name = "hoxi_code_index"
+	first[0].Content[0].Input = json.RawMessage(`{"action":"context","symbol":"Example001"}`)
+	first[1].Content[0].Text = "# pkg/demo.go:1-90 (of 200) [Example001]\n" + first[1].Content[0].Text + "Callees (1):\n  lib.go:5-10"
+
+	got := projectReadOverlaps(append(first, second...))
+	if !strings.HasPrefix(got[3].Content[0].Text, readOverlapPrefix) ||
+		strings.Contains(got[3].Content[0].Text, "unique-045") ||
+		!strings.HasSuffix(got[3].Content[0].Text, overlapLines(88, 135)) {
+		t.Fatalf("expected symbol-only code index context to fold overlapping read lines, got: %.160s", got[3].Content[0].Text)
+	}
+
+	// Truncated header must never fold subsequent read.
+	trunc := append(overlapExchange("a", 1, 90), overlapExchange("b", 31, 135)...)
+	trunc[0].Content[0].Name = "hoxi_code_index"
+	trunc[0].Content[0].Input = json.RawMessage(`{"action":"inspect","symbol":"Example001"}`)
+	trunc[1].Content[0].Text = "# pkg/demo.go:1-90 (of 200) [Example001] [truncated]\n" + trunc[1].Content[0].Text
+	if gotTrunc := projectReadOverlaps(trunc); gotTrunc[3].Content[0].Text != overlapLines(31, 135) {
+		t.Fatal("truncated symbol-only code index output must not fold subsequent read")
+	}
+}
