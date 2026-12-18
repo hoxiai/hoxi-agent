@@ -86,6 +86,7 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		return mcpServerIndex(servers, args.Offset)
 	}
 	var full, compact strings.Builder
+	var guardSnapshots []mcpGuardServerSnapshot
 	matched := 0
 	for _, srv := range servers {
 		if filter != "" && !strings.EqualFold(srv.Name, filter) {
@@ -128,8 +129,21 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		}
 		if filter != "" {
 			args.Server = srv.Name
-			return mcpDiscoveryPage(srv, args, listPayload.Tools, next)
+			out, err := mcpDiscoveryPage(srv, args, listPayload.Tools, next)
+			if err == nil {
+				out.Metadata = mcpGuardListMetadata([]mcpGuardServerSnapshot{{
+					Server:   srv.Name,
+					Complete: args.Cursor == "" && next == "",
+					Tools:    listPayload.Tools,
+				}})
+			}
+			return out, err
 		}
+		guardSnapshots = append(guardSnapshots, mcpGuardServerSnapshot{
+			Server:   srv.Name,
+			Complete: next == "",
+			Tools:    listPayload.Tools,
+		})
 		header := fmt.Sprintf("## Server: %s (%s) — %d tool(s)\n", srv.Name, srv.Type, len(listPayload.Tools))
 		full.WriteString(header)
 		compact.WriteString(header)
@@ -149,7 +163,11 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 			}
 			fmt.Fprintf(&compact, "- %s%s: %s\n", tool.Name, hints, mcpToolSummaryLine(tool.Description))
 			if compact.Len() > maxToolOutputBytes {
-				return mcpServerIndex(servers, 0)
+				idxOut, idxErr := mcpServerIndex(servers, 0)
+				if idxErr == nil {
+					idxOut.Metadata = mcpGuardListMetadata(guardSnapshots)
+				}
+				return idxOut, idxErr
 			}
 		}
 		if hasAnnotations {
@@ -160,13 +178,17 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		compact.WriteString("\n")
 	}
 	out := full.String()
-	if len(out) > maxUnfilteredMCPListBytes {
+	if filter == "" && len(out) > maxUnfilteredMCPListBytes {
 		// Every server's full schemas would be truncated mid-list (forcing a
 		// second, filtered call) and then re-billed on later steps. Return an
 		// index instead and let the model fetch schemas for the server it needs.
 		out = compact.String() + "Schemas omitted. Call mcp_list_tools with {\"server\": \"<name>\"} or with server + tool for an exact schema before mcp_call_tool.\n"
 		if len(out) > maxToolOutputBytes {
-			return mcpServerIndex(servers, 0)
+			idxOut, idxErr := mcpServerIndex(servers, 0)
+			if idxErr == nil {
+				idxOut.Metadata = mcpGuardListMetadata(guardSnapshots)
+			}
+			return idxOut, idxErr
 		}
 	}
 	if matched == 0 {
@@ -177,8 +199,9 @@ func (t *mcpListToolsTool) Execute(ctx context.Context, tc ToolContext, input js
 		return ToolOutput{Title: filter, IsError: true}, fmt.Errorf("MCP server %q not found (configured: %s)", filter, strings.Join(names, ", "))
 	}
 	return ToolOutput{
-		Title:  fmt.Sprintf("%d MCP server(s)", matched),
-		Output: strings.TrimSpace(out),
+		Title:    fmt.Sprintf("%d MCP server(s)", matched),
+		Output:   strings.TrimSpace(out),
+		Metadata: mcpGuardListMetadata(guardSnapshots),
 	}, nil
 }
 

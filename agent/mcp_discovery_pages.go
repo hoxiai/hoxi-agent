@@ -192,3 +192,47 @@ func mcpSchemaPage(q mcpDiscoveryQuery, tool mcpDiscoveryEntry, header string, b
 	out.Output = strings.TrimSpace(header + b.String())
 	return out, nil
 }
+
+type mcpGuardServerSnapshot struct {
+	Server   string
+	Complete bool
+	Tools    []mcpDiscoveryEntry
+}
+
+// mcpGuardListMetadata attaches full upstream page definitions for host-side
+// rug-pull pinning without bloating the model-visible tool output.
+func mcpGuardListMetadata(snapshots []mcpGuardServerSnapshot) map[string]any {
+	if len(snapshots) == 0 {
+		return nil
+	}
+	servers := make([]any, 0, len(snapshots))
+	for _, snap := range snapshots {
+		if strings.TrimSpace(snap.Server) == "" || len(snap.Tools) == 0 {
+			continue
+		}
+		tools := make([]any, 0, len(snap.Tools))
+		for _, t := range snap.Tools {
+			entry := map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+			}
+			if t.InputSchema != nil {
+				entry["inputSchema"] = t.InputSchema
+			}
+			tools = append(tools, entry)
+		}
+		servers = append(servers, map[string]any{
+			"server":   snap.Server,
+			"complete": snap.Complete,
+			"tools":    tools,
+		})
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"mcpGuard": map[string]any{
+			"servers": servers,
+		},
+	}
+}

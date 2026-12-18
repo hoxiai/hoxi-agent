@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -220,5 +221,125 @@ func TestMCPToolDiscoveryAnnotationsAndRFC9457Errors(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("expected RFC 9457 / WWW-Authenticate detail %q in error: %s", want, msg)
 		}
+	}
+}
+
+func TestMCPDiscoveryGuardMetadataAndSingleServerLargeError(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	propEntries := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		propEntries = append(propEntries, `"field_`+string(rune('a'+i/26))+string(rune('a'+i%26))+`":{"type":"string","description":"`+strings.Repeat("giant schema docs ", 40)+`"}`)
+	}
+	hugeSchema := `{"type":"object","properties":{` + strings.Join(propEntries, ",") + `}}`
+	longServerErr := "upstream failed: " + strings.Repeat("detail ", 2500)
+	SetMCPHTTPTransportForTest(mcpRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "broken.invalid" {
+			return nil, errors.New(longServerErr)
+		}
+		var rpc struct {
+			Method string
+			Params struct{ Cursor string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			t.Fatal(err)
+		}
+		switch rpc.Method {
+		case "initialize":
+			return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}`), nil
+		case "notifications/initialized":
+			return mcpJSONResp(202, nil, ""), nil
+		case "tools/list":
+			if r.URL.Host == "paged.invalid" {
+				if rpc.Params.Cursor == "p2" {
+					return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","description":"p2","inputSchema":{"type":"object"}}]}}`), nil
+				}
+				return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first","description":"p1","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}`), nil
+			}
+			return mcpJSONResp(200, nil, `{"jsonrpc":"2.0","id":2,"result":{"tools":[`+
+				`{"name":"alpha","description":"Alpha tool","inputSchema":{"type":"object"}},`+
+				`{"name":"giant","description":"Giant schema tool","inputSchema":`+hugeSchema+`}`+
+				`]}}`), nil
+		default:
+			t.Fatalf("unexpected method %s", rpc.Method)
+			return nil, nil
+		}
+	}))
+	defer SetMCPHTTPTransportForTest(nil)
+
+	tc := ToolContext{WorktreeDir: t.TempDir(), MCPConfig: func() map[string]any {
+		return map[string]any{"mcp": map[string]any{
+			"single": map[string]any{"type": "remote", "url": "https://single.invalid/mcp", "oauth": false},
+			"paged":  map[string]any{"type": "remote", "url": "https://paged.invalid/mcp", "oauth": false},
+			"broken": map[string]any{"type": "remote", "url": "https://broken.invalid/mcp", "oauth": false},
+		}}
+	}}
+	tool := &mcpListToolsTool{}
+
+	extractGuardServer := func(t *testing.T, meta map[string]any) (string, bool, []any) {
+		t.Helper()
+		guard, _ := meta["mcpGuard"].(map[string]any)
+		servers, _ := guard["servers"].([]any)
+		if len(servers) != 1 {
+			t.Fatalf("expected 1 server in mcpGuard metadata, got %+v", meta)
+		}
+		srv, _ := servers[0].(map[string]any)
+		name, _ := srv["server"].(string)
+		complete, _ := srv["complete"].(bool)
+		tools, _ := srv["tools"].([]any)
+		return name, complete, tools
+	}
+
+	// 1. Exact single-tool lookup on a non-paginated server still exposes the full upstream page with complete=true.
+	singleOut, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"single","tool":"alpha"}`))
+	if err != nil {
+		t.Fatalf("single tool lookup failed: %v", err)
+	}
+	name, complete, tools := extractGuardServer(t, singleOut.Metadata)
+	if name != "single" || !complete || len(tools) != 2 {
+		t.Fatalf("expected complete 2-tool guard snapshot for single-tool lookup, got name=%q complete=%v len=%d", name, complete, len(tools))
+	}
+
+	// 2. Oversized schema lookup (mcpSchemaPage) still exposes full tool schemas in mcpGuard metadata.
+	giantOut, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"single","tool":"giant"}`))
+	if err != nil {
+		t.Fatalf("giant schema lookup failed: %v", err)
+	}
+	if !strings.Contains(giantOut.Output, `Large schema "giant"`) {
+		t.Fatalf("expected Large schema paged output, got:\n%s", giantOut.Output)
+	}
+	name, complete, tools = extractGuardServer(t, giantOut.Metadata)
+	if name != "single" || !complete || len(tools) != 2 {
+		t.Fatalf("expected complete 2-tool guard snapshot for oversized schema page, got name=%q complete=%v len=%d", name, complete, len(tools))
+	}
+	giantEntry, _ := tools[1].(map[string]any)
+	if giantEntry["name"] != "giant" || giantEntry["inputSchema"] == nil {
+		t.Fatalf("expected full inputSchema for giant tool in guard metadata, got %+v", giantEntry)
+	}
+
+	// 3. Upstream-paginated server marks BOTH page 1 (nextCursor != "") and page 2 (cursor != "") as complete=false.
+	p1Out, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"paged"}`))
+	if err != nil {
+		t.Fatalf("paged page 1 failed: %v", err)
+	}
+	_, complete, tools = extractGuardServer(t, p1Out.Metadata)
+	if complete || len(tools) != 1 {
+		t.Fatalf("expected partial 1-tool snapshot on cursor page 1, got complete=%v len=%d", complete, len(tools))
+	}
+	p2Out, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"paged","cursor":"p2"}`))
+	if err != nil {
+		t.Fatalf("paged page 2 failed: %v", err)
+	}
+	_, complete, tools = extractGuardServer(t, p2Out.Metadata)
+	if complete || len(tools) != 1 {
+		t.Fatalf("expected partial 1-tool snapshot on cursor page 2, got complete=%v len=%d", complete, len(tools))
+	}
+
+	// 4. Single-server large error (> 12 KiB) must preserve the error message instead of falling back to compact/server index.
+	brokenOut, err := tool.Execute(context.Background(), tc, json.RawMessage(`{"server":"broken"}`))
+	if err != nil {
+		t.Fatalf("broken server lookup failed unexpectedly: %v", err)
+	}
+	if !strings.Contains(brokenOut.Output, "upstream failed:") || strings.Contains(brokenOut.Output, "Schemas omitted.") || strings.Contains(brokenOut.Output, "Large catalog.") {
+		t.Fatalf("expected single-server large error to stay intact, got:\n%s", brokenOut.Output[:min(len(brokenOut.Output), 300)])
 	}
 }
