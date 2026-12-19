@@ -93,6 +93,7 @@ type Engine struct {
 	customRetry          bool
 	nowFn                func() time.Time
 	noFastMode           sync.Map
+	compat               targetCompatMemo
 	turnContextMu        sync.Mutex
 	turnContextMap       map[string]turnContextSnapshot
 	summaryResumes       [maxResumeSessions]*summaryResume
@@ -299,11 +300,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 	foldUnsignedToolSteps := false
 	effectiveEffort := req.Effort
 	effectiveFast := req.FastMode && req.SubtaskDepth == 0
-	if effectiveFast {
-		if _, blocked := e.noFastMode.Load(fastModeMemoKey(target)); blocked {
-			effectiveFast = false
-		}
-	}
+	e.applyMemoizedTargetCompat(&target, &effectiveEffort, &effectiveFast)
 	var totalRetryWait time.Duration
 	pendingSteerResume := false
 	watchSteer := activeSteerWatchSource(req)
@@ -394,7 +391,7 @@ stepLoop:
 		maxSteps = budgetState.maxSteps
 
 		buildStepReq := func() (llm.StreamHTTPRequest, error) {
-			return drv.BuildRequest(ModelRequest{
+			built, buildErr := drv.BuildRequest(ModelRequest{
 				videos:       videos.forTarget(target),
 				SessionID:    req.SessionID,
 				CacheKey:     req.CacheKey,
@@ -407,6 +404,12 @@ stepLoop:
 				Effort:       effectiveEffort,
 				FastMode:     effectiveFast,
 			})
+			if buildErr == nil && target.Protocol == llm.ProtocolOpenAI && e.compat.usesLegacyMaxTokens(target) {
+				if updated, ok := rewriteMaxCompletionTokensToLegacy(built.Body); ok {
+					built.Body = updated
+				}
+			}
+			return built, buildErr
 		}
 		httpReq, err := buildStepReq()
 		if err != nil {
@@ -436,7 +439,7 @@ stepLoop:
 		}
 
 		var streamed stepStreamResult
-		stepThinkingRecovered := false
+		stepThinkingRecovered, stepReasoningDropped, stepLegacyMaxTokens := false, false, false
 
 		tryRecoverThinkingSignature := func(cause error) bool {
 			if stepThinkingRecovered || ctx.Err() != nil || !isRecoverableThinkingSignatureError(cause) {
@@ -509,9 +512,7 @@ stepLoop:
 					attempt = -1
 					continue
 				}
-				if effectiveFast && ctx.Err() == nil && isUnsupportedFastModeError(openErr) {
-					effectiveFast = false
-					e.noFastMode.Store(fastModeMemoKey(target), struct{}{})
+				if ctx.Err() == nil && e.tryOpenCompatDowngrade(openErr, httpReq.Body, &target, &effectiveEffort, &effectiveFast, &stepReasoningDropped, &stepLegacyMaxTokens) {
 					httpReq, err = buildStepReq()
 					if err != nil {
 						return err

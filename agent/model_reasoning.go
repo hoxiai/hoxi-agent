@@ -9,15 +9,16 @@ import (
 )
 
 var (
-	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-])|o[134](?:$|[._:-]))`)
-	openAIOSeriesModelRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])o[134](?:$|[._:-])`)
-	openAIXHighModelRe              = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:gpt-(?:5\.[2-9]|[67])(?:$|[._:-])|.*-codex-max(?:$|[._:-]))`)
-	openAIMaxEffortModelRe          = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-[67](?:$|[._:-])`)
+	openAIResponsesReasoningModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:[5-9]|[1-9]\d+)(?:$|[._:-])|o(?:[13-9]|[1-9]\d+)(?:$|[._:-]))`)
+	openAIOSeriesModelRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])o(?:[13-9]|[1-9]\d+)(?:$|[._:-])`)
+	openAIXHighModelRe              = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:gpt-(?:5\.(?:[2-9]|[1-9]\d+)|[6-9]|[1-9]\d+)(?:$|[._:-])|.*-codex-max(?:$|[._:-]))`)
+	openAIMaxEffortModelRe          = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-(?:[6-9]|[1-9]\d+)(?:$|[._:-])`)
 	openAIProHighOnlyRe             = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-[56]-pro(?:$|-\d{4}-\d\d-\d\d$|[._:-])`)
-	openAIGPT5MinorProRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.[2-9]-pro(?:$|-\d{4}-\d\d-\d\d$|[._:-])`)
+	openAIGPT5MinorProRe            = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.(?:[2-9]|[1-9]\d+)-pro(?:$|-\d{4}-\d\d-\d\d$|[._:-])`)
 	openAIMiniHighCapRe             = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:gpt-5(?:\.1)?-(?:mini|nano|codex-mini)|codex-mini)(?:$|[._:-])`)
-	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5|gpt-[567](?:\.\d+)?-chat)(?:$|[._:-])`)
+	nonReasoningOpenAIModelRe       = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:chatgpt-4o|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4(?:$|-turbo|-0\d{3}|-1\d{3}|-32k|-vision)|gpt-3\.5|gpt-(?:[5-9]|[1-9]\d+)(?:\.\d+)?-chat)(?:$|[._:-])`)
 	proxyBakedEffortSuffixRe        = regexp.MustCompile(`(?i)(?:-(?:low|medium|high|xhigh|max)|:thinking)$`)
+	proxyBakedMaxEffortFamilyRe     = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:claude|gpt|gemini|codex|o(?:[13-9]|[1-9]\d+))(?:$|[._:-])`)
 )
 
 func clampOpenAIReasoningEffort(target llm.StreamTarget, effort string) string {
@@ -66,9 +67,13 @@ func hasProxyBakedEffortSuffixForTarget(target llm.StreamTarget) bool {
 	if !proxyBakedEffortSuffixRe.MatchString(lower) {
 		return false
 	}
-	// Real upstream models whose names end in "-max" (not a proxy effort tier).
-	if strings.HasSuffix(lower, "-codex-max") || (strings.Contains(lower, "qwen") && strings.HasSuffix(lower, "-max")) {
-		return false
+	// Real upstream models whose names end in "-max" (e.g. qwen-max, glm-5-max,
+	// minimax-m2-max, mistral-max, *-codex-max) are not proxy effort suffixes;
+	// only treat "-max" as baked for families whose proxies append effort tiers.
+	if strings.HasSuffix(lower, "-max") {
+		if strings.HasSuffix(lower, "-codex-max") || !proxyBakedMaxEffortFamilyRe.MatchString(lower) {
+			return false
+		}
 	}
 	return true
 }

@@ -95,6 +95,41 @@ func sanitizeGeminiParametersSchema(node any) any {
 			switch k {
 			case "additionalProperties", "$schema", "$id", "default":
 				continue
+			case "const":
+				if _, hasEnum := v["enum"]; !hasEnum {
+					out["enum"] = []any{val}
+				}
+				continue
+			case "type":
+				var typeItems []string
+				switch rawType := val.(type) {
+				case []any:
+					for _, item := range rawType {
+						if s, ok := item.(string); ok {
+							typeItems = append(typeItems, s)
+						}
+					}
+				case []string:
+					typeItems = rawType
+				}
+				if len(typeItems) > 0 {
+					var primary string
+					nullable := false
+					for _, s := range typeItems {
+						if strings.EqualFold(strings.TrimSpace(s), "null") {
+							nullable = true
+						} else if primary == "" {
+							primary = s
+						}
+					}
+					if primary != "" {
+						out["type"] = primary
+					}
+					if nullable {
+						out["nullable"] = true
+					}
+					continue
+				}
 			case "properties":
 				if props, ok := val.(map[string]any); ok {
 					cleanProps := make(map[string]any, len(props))

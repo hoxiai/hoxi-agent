@@ -8,7 +8,10 @@ import (
 	"github.com/hoxiai/hoxi-agent/llm"
 )
 
-var openAI272KCliffModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.4(?:-pro)?(?:$|-\d{4}-\d\d-\d\d$)`)
+var (
+	openAI272KCliffModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])gpt-5\.4(?:-pro)?(?:$|-\d{4}-\d\d-\d\d$)`)
+	geminiCliffVersionRe   = regexp.MustCompile(`(?i)gemini-(?:2\.5|(?:[3-9]|[1-9]\d+)(?:$|[._:-]))`)
+)
 
 // hasLongContextPricingCliff reports whether modelID belongs to a model family
 // that typically applies a 2x long-context pricing cliff above 200K tokens.
@@ -17,10 +20,7 @@ func hasLongContextPricingCliff(modelID string) bool {
 	if lower == "" {
 		return false
 	}
-	return strings.Contains(lower, "claude") ||
-		strings.Contains(lower, "gemini-2.5") ||
-		strings.Contains(lower, "gemini-3") ||
-		strings.Contains(lower, "gemini-4")
+	return strings.Contains(lower, "claude") || geminiCliffVersionRe.MatchString(lower)
 }
 
 // hasOpenAI272KPricingCliff reports whether modelID is a 1M-window GPT-5.4 tier

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/hoxiai/hoxi-agent/llm"
@@ -205,6 +206,8 @@ func orphanToolResultAsText(b ContentBlock) ContentBlock {
 	}
 }
 
+var geminiModernVersionRe = regexp.MustCompile(`(?i)gemini-(?:2\.5|(?:[3-9]|[1-9]\d+)(?:$|[._:-])|(?:pro|flash)-latest)`)
+
 func geminiNeedsThoughtSignatureFallback(target llm.StreamTarget, hasThinkingConfig bool) bool {
 	if hasThinkingConfig {
 		return true
@@ -216,10 +219,7 @@ func geminiNeedsThoughtSignatureFallback(target llm.StreamTarget, hasThinkingCon
 	if strings.Contains(lower, "gemini-1.") || strings.Contains(lower, "gemini-2.0") {
 		return false
 	}
-	return strings.Contains(lower, "gemini-2.5") ||
-		strings.Contains(lower, "gemini-3") ||
-		strings.Contains(lower, "gemini-4") ||
-		strings.Contains(lower, "thinking")
+	return geminiModernVersionRe.MatchString(lower) || strings.Contains(lower, "thinking")
 }
 
 func blocksHaveToolResult(blocks []ContentBlock) bool {

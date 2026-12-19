@@ -11,7 +11,7 @@ import (
 // the count-free "*** Begin Patch" apply_patch envelope format. Other families
 // (Gemini, Claude, DeepSeek, Qwen, Grok, etc.) achieve markedly higher
 // first-try accuracy with edit + multiedit.
-var openAIApplyPatchModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:4\.1|5|6|7)(?:$|[._:-])|o[34](?:$|[._:-]))`)
+var openAIApplyPatchModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:4\.1|[5-9]|[1-9]\d+)(?:$|[._:-])|o(?:[3-9]|[1-9]\d+)(?:$|[._:-]))`)
 
 func configuredEditToolSurface(cfgDoc map[string]any) string {
 	if cfgDoc == nil {

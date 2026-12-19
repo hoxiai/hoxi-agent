@@ -43,7 +43,7 @@ func (d *openaiDriver) BuildRequest(req ModelRequest) (llm.StreamHTTPRequest, er
 	return d.buildChatCompletionsRequest(req)
 }
 
-var openAIChatModelTokenRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:4o|4\.1|5|6|7)|o[134](?:$|[._:-]))`)
+var openAIChatModelTokenRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:4o|4\.1|[5-9]|[1-9]\d+)|o(?:[13-9]|[1-9]\d+)(?:$|[._:-]))`)
 
 func isStrictOpenAIChatHost(target llm.StreamTarget) bool {
 	raw := strings.TrimSpace(target.BaseURL)
@@ -80,7 +80,7 @@ func isStrictNonOpenAIChatHost(target llm.StreamTarget) bool {
 	return false
 }
 
-var extendedRetentionModel = regexp.MustCompile(`(?i)^(gpt-6(?:[.-][a-z0-9]+)*|gpt-5(?:\.5(-pro)?|\.4(-pro|-mini|-nano|-codex)?|\.3(-codex)?|\.2(-pro|-codex)?|\.1(-codex(-max|-mini)?|-chat-latest)?|-pro|-mini|-codex)?|gpt-4\.1)(-\d{4}-\d\d-\d\d)?$`)
+var extendedRetentionModel = regexp.MustCompile(`(?i)^(gpt-(?:[6-9]|[1-9]\d+)(?:[.-][a-z0-9]+)*|gpt-5(?:\.5(-pro)?|\.4(-pro|-mini|-nano|-codex)?|\.3(-codex)?|\.2(-pro|-codex)?|\.1(-codex(-max|-mini)?|-chat-latest)?|-pro|-mini|-codex)?|gpt-4\.1)(-\d{4}-\d\d-\d\d)?$`)
 
 func supportsResponsesExtendedRetention(t llm.StreamTarget) bool {
 	u, err := url.Parse(t.BaseURL)
@@ -189,7 +189,9 @@ func requiresToolReasoningField(target llm.StreamTarget, msgs []Message) bool {
 	lowerMod := strings.ToLower(strings.TrimSpace(target.ModelID))
 	return strings.Contains(lowerMod, "deepseek-reasoner") ||
 		strings.Contains(lowerMod, "deepseek-r1") ||
-		(strings.Contains(lowerMod, "kimi") && strings.Contains(lowerMod, "thinking")) ||
+		strings.Contains(lowerMod, "deepseek-v4") ||
+		(strings.Contains(lowerMod, "kimi") && (strings.Contains(lowerMod, "thinking") || strings.Contains(lowerMod, "k2.5") || strings.Contains(lowerMod, "k2-5") || strings.Contains(lowerMod, "k3"))) ||
+		(strings.Contains(lowerMod, "glm-5") && !strings.Contains(lowerMod, "flash") && !strings.Contains(lowerMod, "air")) ||
 		strings.HasSuffix(lowerMod, ":thinking")
 }
 

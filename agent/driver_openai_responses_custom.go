@@ -92,7 +92,7 @@ func isCodexBackendTarget(target llm.StreamTarget) bool {
 	return llm.IsCodexBackendURL(target.BaseURL)
 }
 
-var freeformApplyPatchModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:5|6|7)(?:$|[._:-]))`)
+var freeformApplyPatchModelRe = regexp.MustCompile(`(?i)(?:^|[/:_-])(?:codex|gpt-(?:[5-9]|[1-9]\d+)(?:$|[._:-]))`)
 
 func isOfficialOpenAIResponsesHost(target llm.StreamTarget) bool {
 	raw := strings.TrimSpace(target.BaseURL)

@@ -16,7 +16,7 @@ import (
 
 const anthropicFastModeBetaHeader = "fast-mode-2026-02-01"
 
-var openAIFastModelTokenRe = regexp.MustCompile(`(?i)(?:^|[/-])(?:gpt-(?:4o|5|6|7)|o[34](?:$|[.-])|codex)`)
+var openAIFastModelTokenRe = regexp.MustCompile(`(?i)(?:^|[/-])(?:gpt-(?:4o|[5-9]|[1-9]\d+)|o(?:[3-9]|[1-9]\d+)(?:$|[.-])|codex)`)
 
 func fastModeMemoKey(target llm.StreamTarget) string {
 	return strings.ToLower(strings.TrimSpace(target.ProviderID)) + "|" +
