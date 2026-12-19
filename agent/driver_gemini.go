@@ -51,34 +51,69 @@ func isEmptyGeminiObjectSchema(schema map[string]any) bool {
 	return len(props) == 0
 }
 
-func schemaHasFreeformObject(node any, isRoot bool) bool {
+// Gemini's typed Schema has only one type plus a nullable bit. More complex
+// unions need parametersJsonSchema so no alternative or constraint is lost.
+func geminiSimpleType(raw any) (primary string, nullable, ok bool) {
+	var types []string
+	switch v := raw.(type) {
+	case nil:
+		return "", false, true
+	case string:
+		return v, false, true
+	case []string:
+		types = v
+	case []any:
+		for _, item := range v {
+			s, valid := item.(string)
+			if !valid {
+				return "", false, false
+			}
+			types = append(types, s)
+		}
+	default:
+		return "", false, false
+	}
+	for _, typ := range types {
+		if strings.EqualFold(strings.TrimSpace(typ), "null") {
+			nullable = true
+		} else if primary == "" {
+			primary = typ
+		} else if typ != primary {
+			return "", false, false
+		}
+	}
+	return primary, nullable, primary != ""
+}
+
+func needsGeminiJSONSchema(node any, isRoot bool) bool {
 	m, ok := node.(map[string]any)
 	if !ok || len(m) == 0 {
 		return false
 	}
-	if !isRoot {
-		typ, _ := m["type"].(string)
-		if strings.EqualFold(strings.TrimSpace(typ), "object") {
-			props, _ := m["properties"].(map[string]any)
-			if len(props) == 0 {
-				return true
-			}
+	typ, _, simple := geminiSimpleType(m["type"])
+	if !simple {
+		return true
+	}
+	if !isRoot && strings.EqualFold(strings.TrimSpace(typ), "object") {
+		props, _ := m["properties"].(map[string]any)
+		if len(props) == 0 {
+			return true
 		}
 	}
 	if props, ok := m["properties"].(map[string]any); ok {
 		for _, v := range props {
-			if schemaHasFreeformObject(v, false) {
+			if needsGeminiJSONSchema(v, false) {
 				return true
 			}
 		}
 	}
-	if items, ok := m["items"]; ok && schemaHasFreeformObject(items, false) {
+	if items, ok := m["items"]; ok && needsGeminiJSONSchema(items, false) {
 		return true
 	}
 	for _, comb := range []string{"anyOf", "oneOf", "allOf"} {
 		if arr, ok := m[comb].([]any); ok {
 			for _, v := range arr {
-				if schemaHasFreeformObject(v, false) {
+				if needsGeminiJSONSchema(v, false) {
 					return true
 				}
 			}
@@ -101,30 +136,8 @@ func sanitizeGeminiParametersSchema(node any) any {
 				}
 				continue
 			case "type":
-				var typeItems []string
-				switch rawType := val.(type) {
-				case []any:
-					for _, item := range rawType {
-						if s, ok := item.(string); ok {
-							typeItems = append(typeItems, s)
-						}
-					}
-				case []string:
-					typeItems = rawType
-				}
-				if len(typeItems) > 0 {
-					var primary string
-					nullable := false
-					for _, s := range typeItems {
-						if strings.EqualFold(strings.TrimSpace(s), "null") {
-							nullable = true
-						} else if primary == "" {
-							primary = s
-						}
-					}
-					if primary != "" {
-						out["type"] = primary
-					}
+				if primary, nullable, ok := geminiSimpleType(val); ok && primary != "" {
+					out["type"] = primary
 					if nullable {
 						out["nullable"] = true
 					}
@@ -162,7 +175,7 @@ func buildGeminiFunctionDeclaration(t ToolSpec) map[string]any {
 	if isEmptyGeminiObjectSchema(t.Parameters) {
 		return decl
 	}
-	if t.Name == "call_host_tool" || schemaHasFreeformObject(t.Parameters, true) {
+	if t.Name == "call_host_tool" || needsGeminiJSONSchema(t.Parameters, true) {
 		decl["parametersJsonSchema"] = t.Parameters
 		return decl
 	}

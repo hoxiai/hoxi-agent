@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -86,6 +87,54 @@ func TestEngineDowngradesUnsupportedReasoningParamAndMemoizes(t *testing.T) {
 	}
 	if len(client.calls) != 3 {
 		t.Fatalf("turn 2 should skip 400 via memoization, total calls = %d, want 3", len(client.calls))
+	}
+}
+
+func TestRejectedEffortValueDoesNotDisableOtherEfforts(t *testing.T) {
+	target := llm.StreamTarget{
+		ProviderID: "compat", ModelID: "custom-reasoner", Protocol: llm.ProtocolOpenAI,
+		BaseURL: "https://compat.example/v1", HasEndpoint: true,
+		Variants: map[string]any{
+			"medium": map[string]any{"reasoningEffort": "medium"},
+			"high":   map[string]any{"reasoningEffort": "high"},
+		},
+	}
+	for _, message := range []string{
+		"Invalid value for reasoning_effort: high. Supported values are low and medium",
+		"Unsupported value: reasoning_effort does not support high",
+		"reasoning_effort 'high' is not supported",
+	} {
+		t.Run(message, func(t *testing.T) {
+			var seen []string
+			open := func(req llm.StreamHTTPRequest) (*http.Response, error) {
+				var body struct {
+					Effort string `json:"reasoning_effort"`
+				}
+				if err := json.Unmarshal(req.Body, &body); err != nil {
+					t.Fatal(err)
+				}
+				seen = append(seen, body.Effort)
+				if body.Effort == "high" {
+					return nil, &llm.StreamHTTPError{StatusCode: http.StatusBadRequest, Message: message}
+				}
+				return okChatSSEResponse("ok"), nil
+			}
+			eng := NewDefaultEngine(&mockCompatStreamClient{
+				target: target, handlers: []func(llm.StreamHTTPRequest) (*http.Response, error){open},
+			})
+			ws := t.TempDir()
+			for _, effort := range []string{"medium", "high", "medium"} {
+				if err := eng.RunTurn(context.Background(), TurnRequest{
+					SessionID: "ses_" + effort, WorktreeDir: ws, ProviderID: target.ProviderID,
+					ModelID: target.ModelID, Effort: effort, UserPrompt: "hi",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(seen, []string{"medium", "high", "", "medium"}) {
+				t.Fatalf("efforts including fallback = %q; rejection must only affect the current turn", seen)
+			}
+		})
 	}
 }
 
@@ -225,6 +274,44 @@ func TestGeminiSanitizeParametersSchemaConstAndNullableUnion(t *testing.T) {
 	tag := props["tag"].(map[string]any)
 	if tag["type"] != "integer" || tag["nullable"] != true {
 		t.Fatalf("expected nullable integer, got %+v", tag)
+	}
+}
+
+func TestGeminiPreservesMultipleNonNullTypesInToolRequest(t *testing.T) {
+	for _, types := range []any{[]any{"string", "integer", "null"}, []string{"integer", "string"}} {
+		schema := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"keys": map[string]any{"type": "array", "items": map[string]any{"type": types, "minimum": 0}},
+			},
+			"required": []string{"keys"},
+		}
+		want, err := json.Marshal(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := newGeminiDriver().BuildRequest(ModelRequest{
+			Target: llm.StreamTarget{ProviderID: "google", ModelID: "gemini-2.5-pro", Protocol: llm.ProtocolGoogle},
+			Tools:  []ToolSpec{{Name: "lookup", Description: "Lookup by name or number", Parameters: schema}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			Tools []struct {
+				Decls []map[string]json.RawMessage `json:"functionDeclarations"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(req.Body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Tools) != 1 || len(payload.Tools[0].Decls) != 1 {
+			t.Fatalf("expected one function declaration, got %s", req.Body)
+		}
+		decl := payload.Tools[0].Decls[0]
+		if decl["parameters"] != nil || string(decl["parametersJsonSchema"]) != string(want) {
+			t.Fatalf("union schema changed: want %s, got %s", want, req.Body)
+		}
 	}
 }
 

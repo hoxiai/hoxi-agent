@@ -140,6 +140,26 @@ func isUnsupportedMaxCompletionTokensError(err error) bool {
 	return strings.Contains(lower, "max_completion_tokens") && isCompatParamRejection(lower)
 }
 
+// A rejected tier can be retried without reasoning for this turn, but is not
+// evidence that other turns (or sessions) cannot use the field at all. Only
+// cache explicit field rejections; ambiguous validation errors stay local.
+func rejectsReasoningField(err error) bool {
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "value") || strings.Contains(msg, "must be one of") {
+		return false
+	}
+	for _, phrase := range []string{
+		"unknown parameter", "unsupported parameter", "unrecognized parameter", "does not support parameter",
+		"unknown field", "unsupported field", "unrecognized field", "extra inputs are not permitted",
+		"reasoning is not supported", "reasoning_effort is not supported",
+	} {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func rewriteMaxCompletionTokensToLegacy(body []byte) ([]byte, bool) {
 	if len(body) == 0 {
 		return body, false
@@ -205,7 +225,9 @@ func (e *Engine) tryOpenCompatDowngrade(
 			*effectiveEffort = ""
 		}
 		target.EffortBakedIn = true
-		e.compat.markNoReasoning(*target)
+		if rejectsReasoningField(openErr) {
+			e.compat.markNoReasoning(*target)
+		}
 		return true
 	}
 	if stepLegacyMaxTokens != nil && !*stepLegacyMaxTokens &&
