@@ -20,7 +20,7 @@ func (t *hoxiCodeIndexTool) Parameters() map[string]any {
 
 func hoxiCodeIndexDescription(lspEnabled bool) string {
 	if lspEnabled {
-		return "Worktree code graph & LSP navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, or LSP definition/hover/implementations/diagnostics."
+		return "Worktree code graph & LSP navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, or LSP symbols/definition/hover/implementations/diagnostics."
 	}
 	return "Worktree code graph navigation—prefer before full-file reads or wide grep. Actions: search, context (source+callers+callees+impact+tests), inspect, map, callers, callees, impact, refresh."
 }
@@ -29,8 +29,8 @@ func hoxiCodeIndexParameters(lspEnabled bool) map[string]any {
 	actions := []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "refresh"}
 	actionDesc := "map|context|search|inspect|callers|callees|impact|refresh"
 	if lspEnabled {
-		actions = []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "definition", "hover", "implementations", "diagnostics", "refresh"}
-		actionDesc = "map|context|search|inspect|callers|callees|impact|definition|hover|implementations|diagnostics|refresh"
+		actions = []string{"map", "context", "search", "inspect", "callers", "callees", "impact", "symbols", "definition", "hover", "implementations", "diagnostics", "refresh"}
+		actionDesc = "map|context|search|inspect|callers|callees|impact|symbols|definition|hover|implementations|diagnostics|refresh"
 	}
 	props := map[string]any{
 		"action": map[string]any{

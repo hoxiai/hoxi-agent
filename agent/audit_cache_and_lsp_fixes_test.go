@@ -36,7 +36,7 @@ func TestCodeIndexToolSchemaGatesLSPActions(t *testing.T) {
 	props, _ := noLSPSpec.Parameters["properties"].(map[string]any)
 	actionObj, _ := props["action"].(map[string]any)
 	actions, _ := actionObj["enum"].([]string)
-	for _, forbidden := range []string{"definition", "hover", "implementations", "diagnostics"} {
+	for _, forbidden := range []string{"symbols", "definition", "hover", "implementations", "diagnostics"} {
 		if slices.Contains(actions, forbidden) {
 			t.Fatalf("expected non-LSP hoxi_code_index schema to omit %q, got %v", forbidden, actions)
 		}
@@ -51,14 +51,14 @@ func TestCodeIndexToolSchemaGatesLSPActions(t *testing.T) {
 		t.Fatalf("expected 8 graph actions starting with map, got %v", actions)
 	}
 
-	// Opt-in LSP catalog restores all 12 actions + column.
+	// Opt-in LSP catalog restores all 13 actions + column.
 	withLSP := newHostToolCatalog(nil)
 	withLSP.codeIndexLSP = true
 	lspSpec := findCodeIndex(withLSP.specs(reg, "build", 0))
 	lspProps, _ := lspSpec.Parameters["properties"].(map[string]any)
 	lspActionObj, _ := lspProps["action"].(map[string]any)
 	lspActions, _ := lspActionObj["enum"].([]string)
-	for _, want := range []string{"definition", "hover", "implementations", "diagnostics"} {
+	for _, want := range []string{"symbols", "definition", "hover", "implementations", "diagnostics"} {
 		if !slices.Contains(lspActions, want) {
 			t.Fatalf("expected LSP-enabled hoxi_code_index schema to include %q, got %v", want, lspActions)
 		}
