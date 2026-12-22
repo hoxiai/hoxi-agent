@@ -44,7 +44,7 @@ type hoxiBrowserTool struct{}
 
 func (t *hoxiBrowserTool) Name() string { return "hoxi_browser" }
 func (t *hoxiBrowserTool) Description() string {
-	return "Control the active session browser (Desktop Window with persistent ~/.hoxi/browser-profile sign-ins, Background persistent headless Chrome, isolated Temporary headless Chrome, or an attached Chrome Link tab). Call navigate with an HTTP(S) URL (optional waitUntil: domcontentloaded|load|networkidle) to open a page; snapshot, screenshot, and diagnostics only inspect an already-open browser and return empty tabs when idle. snapshot traverses Shadow DOM and visible iframes, prioritizes on-screen controls, and returns visible text, viewport bounds, and controls with live @e1..@e200 refs (plus role, state, context, select options, and non-sensitive values); pass @eN or a CSS/'>>>' shadow selector to click, hover, drag, type, select, scroll, or wait. click verifies actionability/occlusion, supports button and clickCount (1..3), and auto-follows target='_blank' popups. screenshot supports annotate=true to overlay @eN visual markers. wait supports selector, text, url, state (visible|hidden|networkidle), and timeoutMs (100..30000). Use action='dialog' with accept=true/false when activeDialog appears. evaluate supports both sync and async/Promise JS expressions. Read-only actions (snapshot, screenshot, diagnostics, wait) skip approval; all mutations (including drag, dialog, evaluate) require approval, and manual mode blocks agent control."
+	return "Control the active session browser (Desktop Window with persistent ~/.hoxi/browser-profile sign-ins, Background persistent headless Chrome per conversation or shared per project, pooled Temporary headless Chrome, or an attached Chrome Link tab). Call navigate with an HTTP(S) URL (optional waitUntil: domcontentloaded|load|networkidle) to open a page; snapshot, screenshot, and diagnostics only inspect an already-open browser and return empty tabs when idle. snapshot traverses Open & Closed Shadow DOM (via CDP AXTree) and visible iframes, prioritizes on-screen controls, and returns visible text, viewport bounds, and controls with live @e1..@e200 refs (plus role, state, context, select options, and non-sensitive values); pass @eN or a CSS/'>>>' shadow selector to click, hover, drag, type, select, scroll, upload, or wait. click verifies actionability/occlusion, supports button and clickCount (1..3), and auto-follows target='_blank' popups. upload attaches 1..10 non-secret workspace-relative files to a file input (selector/@eN) or an active file chooser dialog. screenshot supports annotate=true to overlay @eN visual markers. wait supports selector, text, url, state (visible|hidden|networkidle), and timeoutMs (100..30000). Use action='dialog' with accept=true/false when activeDialog appears. evaluate supports both sync and async/Promise JS expressions. Read-only actions (snapshot, screenshot, diagnostics, wait) skip approval; viewport browsing (scroll, hover, tab_select) skips approval outside manual mode; mutations require approval and upload always requires one-time approval; manual mode blocks agent control."
 }
 func (t *hoxiBrowserTool) IsReadOnly() bool { return false }
 func (t *hoxiBrowserTool) Parameters() map[string]any {
@@ -55,14 +55,15 @@ func (t *hoxiBrowserTool) Parameters() map[string]any {
 				"type": "string",
 				"enum": []string{
 					"navigate", "back", "forward", "reload", "click", "hover", "drag", "type", "select", "key",
-					"scroll", "wait", "dialog", "snapshot", "screenshot", "diagnostics", "evaluate",
+					"scroll", "wait", "dialog", "upload", "snapshot", "screenshot", "diagnostics", "evaluate",
 					"tab_new", "tab_select", "tab_close", "close",
 				},
 				"description": "Browser action to perform",
 			},
 			"url":            map[string]any{"type": "string", "description": "HTTP(S) URL for navigate/tab_new, or URL substring to match for wait"},
-			"selector":       map[string]any{"type": "string", "description": "CSS selector, shadow '>>>' selector, or @eN snapshot ref (e.g. @e3) for click, hover, drag start, type, select, scroll container, or wait"},
+			"selector":       map[string]any{"type": "string", "description": "CSS selector, shadow '>>>' selector, or @eN snapshot ref (e.g. @e3) for click, hover, drag start, type, select, scroll container, upload input, or wait"},
 			"targetSelector": map[string]any{"type": "string", "description": "Destination CSS selector or @eN ref for action='drag'"},
+			"files":          map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": map[string]any{"type": "string"}, "description": "1..10 workspace-relative non-secret file paths for action='upload'"},
 			"text":           map[string]any{"type": "string", "description": "Text to type, option value/label for select, visible text substring for wait, prompt reply for dialog, or sync/async JS expression for evaluate"},
 			"key":            map[string]any{"type": "string", "description": "DOM key chord (e.g. Enter, Escape, Tab, Control+a) for key, or optional trailing key after type"},
 			"clear":          map[string]any{"type": "boolean", "description": "Clear existing input/textarea/contenteditable value before typing (action='type' only)"},

@@ -186,12 +186,12 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	for _, a := range actEnum {
 		enumSet[a] = true
 	}
-	for _, want := range []string{"hover", "drag", "dialog", "select", "wait", "diagnostics", "snapshot", "screenshot", "evaluate"} {
+	for _, want := range []string{"hover", "drag", "dialog", "upload", "select", "wait", "diagnostics", "snapshot", "screenshot", "evaluate"} {
 		if !enumSet[want] {
 			t.Fatalf("hoxi_browser missing action %q", want)
 		}
 	}
-	for _, prop := range []string{"clear", "timeoutMs", "state", "waitUntil", "button", "clickCount", "targetSelector", "accept", "annotate", "viewportOnly"} {
+	for _, prop := range []string{"clear", "timeoutMs", "state", "waitUntil", "button", "clickCount", "targetSelector", "files", "accept", "annotate", "viewportOnly"} {
 		if _, ok := brProps[prop]; !ok {
 			t.Fatalf("hoxi_browser missing %s parameter", prop)
 		}
