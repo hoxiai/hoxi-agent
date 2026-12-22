@@ -44,7 +44,7 @@ type hoxiBrowserTool struct{}
 
 func (t *hoxiBrowserTool) Name() string { return "hoxi_browser" }
 func (t *hoxiBrowserTool) Description() string {
-	return "Control the active session browser (Desktop Window with persistent ~/.hoxi/browser-profile sign-ins, isolated headless Chrome, or an attached Chrome Link tab). Call navigate with an HTTP(S) URL to open a page; snapshot, screenshot, and diagnostics only inspect an already-open browser and return empty tabs when idle. snapshot returns visible text plus interactive controls with @e1..@e200 refs; pass @eN or a CSS selector to click, hover, type, select, or wait. For action='type', pass clear=true to replace existing input text and/or key (e.g. 'Enter' or 'Tab') to submit in one step. For <select> dropdowns, use action='select' with selector and text (option value or label). Read-only actions (snapshot, screenshot, diagnostics, wait) skip approval; all mutations (including evaluate) require approval, and manual mode blocks agent control."
+	return "Control the active session browser (Desktop Window with persistent ~/.hoxi/browser-profile sign-ins, Background persistent headless Chrome, isolated Temporary headless Chrome, or an attached Chrome Link tab). Call navigate with an HTTP(S) URL (optional waitUntil: domcontentloaded|load|networkidle) to open a page; snapshot, screenshot, and diagnostics only inspect an already-open browser and return empty tabs when idle. snapshot traverses Shadow DOM and visible iframes, prioritizes on-screen controls, and returns visible text, viewport bounds, and controls with live @e1..@e200 refs (plus role, state, context, select options, and non-sensitive values); pass @eN or a CSS/'>>>' shadow selector to click, hover, drag, type, select, scroll, or wait. click verifies actionability/occlusion, supports button and clickCount (1..3), and auto-follows target='_blank' popups. screenshot supports annotate=true to overlay @eN visual markers. wait supports selector, text, url, state (visible|hidden|networkidle), and timeoutMs (100..30000). Use action='dialog' with accept=true/false when activeDialog appears. evaluate supports both sync and async/Promise JS expressions. Read-only actions (snapshot, screenshot, diagnostics, wait) skip approval; all mutations (including drag, dialog, evaluate) require approval, and manual mode blocks agent control."
 }
 func (t *hoxiBrowserTool) IsReadOnly() bool { return false }
 func (t *hoxiBrowserTool) Parameters() map[string]any {
@@ -54,23 +54,33 @@ func (t *hoxiBrowserTool) Parameters() map[string]any {
 			"action": map[string]any{
 				"type": "string",
 				"enum": []string{
-					"navigate", "back", "forward", "reload", "click", "hover", "type", "select", "key",
-					"scroll", "wait", "snapshot", "screenshot", "diagnostics", "evaluate",
+					"navigate", "back", "forward", "reload", "click", "hover", "drag", "type", "select", "key",
+					"scroll", "wait", "dialog", "snapshot", "screenshot", "diagnostics", "evaluate",
 					"tab_new", "tab_select", "tab_close", "close",
 				},
 				"description": "Browser action to perform",
 			},
-			"url":       map[string]any{"type": "string", "description": "HTTP(S) URL for navigate or tab_new"},
-			"selector":  map[string]any{"type": "string", "description": "CSS selector or @eN snapshot ref (e.g. @e3) for click, hover, type, select, or wait"},
-			"text":      map[string]any{"type": "string", "description": "Text to type, option value/label for select, or synchronous JS expression for evaluate"},
-			"key":       map[string]any{"type": "string", "description": "DOM key chord (e.g. Enter, Escape, Tab, Control+a) for key, or optional trailing key after type"},
-			"clear":     map[string]any{"type": "boolean", "description": "Clear existing input/textarea value before typing (action='type' only)"},
-			"timeoutMs": map[string]any{"type": "integer", "minimum": 100, "maximum": 10000, "description": "Bounded wait timeout in milliseconds (100..10000, action='wait' only)"},
-			"x":         map[string]any{"type": "number", "description": "Viewport CSS X coordinate"},
-			"y":         map[string]any{"type": "number", "description": "Viewport CSS Y coordinate"},
-			"deltaX":    map[string]any{"type": "number", "description": "Horizontal scroll delta"},
-			"deltaY":    map[string]any{"type": "number", "description": "Vertical scroll delta"},
-			"tabID":     map[string]any{"type": "string", "description": "Tab identifier for tab_select or tab_close"},
+			"url":            map[string]any{"type": "string", "description": "HTTP(S) URL for navigate/tab_new, or URL substring to match for wait"},
+			"selector":       map[string]any{"type": "string", "description": "CSS selector, shadow '>>>' selector, or @eN snapshot ref (e.g. @e3) for click, hover, drag start, type, select, scroll container, or wait"},
+			"targetSelector": map[string]any{"type": "string", "description": "Destination CSS selector or @eN ref for action='drag'"},
+			"text":           map[string]any{"type": "string", "description": "Text to type, option value/label for select, visible text substring for wait, prompt reply for dialog, or sync/async JS expression for evaluate"},
+			"key":            map[string]any{"type": "string", "description": "DOM key chord (e.g. Enter, Escape, Tab, Control+a) for key, or optional trailing key after type"},
+			"clear":          map[string]any{"type": "boolean", "description": "Clear existing input/textarea/contenteditable value before typing (action='type' only)"},
+			"timeoutMs":      map[string]any{"type": "integer", "minimum": 100, "maximum": 30000, "description": "Bounded wait timeout in milliseconds (100..30000, action='wait' only)"},
+			"state":          map[string]any{"type": "string", "enum": []string{"visible", "hidden", "networkidle"}, "description": "Wait condition state for action='wait' (default: visible)"},
+			"waitUntil":      map[string]any{"type": "string", "enum": []string{"domcontentloaded", "load", "networkidle"}, "description": "Navigation readiness level for navigate or tab_new"},
+			"button":         map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}, "description": "Mouse button for action='click' (default: left)"},
+			"clickCount":     map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count for action='click' (1=single, 2=double, 3=triple)"},
+			"accept":         map[string]any{"type": "boolean", "description": "Accept (true) or dismiss (false) an active alert/confirm/prompt dialog (action='dialog' only)"},
+			"annotate":       map[string]any{"type": "boolean", "description": "Overlay @eN visual markers on viewport controls during action='screenshot'"},
+			"viewportOnly":   map[string]any{"type": "boolean", "description": "Return only controls currently inside the viewport for action='snapshot'"},
+			"x":              map[string]any{"type": "number", "description": "Viewport CSS X coordinate"},
+			"y":              map[string]any{"type": "number", "description": "Viewport CSS Y coordinate"},
+			"endX":           map[string]any{"type": "number", "description": "Drag destination viewport CSS X coordinate"},
+			"endY":           map[string]any{"type": "number", "description": "Drag destination viewport CSS Y coordinate"},
+			"deltaX":         map[string]any{"type": "number", "description": "Horizontal scroll delta"},
+			"deltaY":         map[string]any{"type": "number", "description": "Vertical scroll delta"},
+			"tabID":          map[string]any{"type": "string", "description": "Tab identifier for tab_select or tab_close"},
 		},
 		"required": []string{"action"},
 	}

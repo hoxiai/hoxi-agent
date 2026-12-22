@@ -186,16 +186,15 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	for _, a := range actEnum {
 		enumSet[a] = true
 	}
-	for _, want := range []string{"hover", "select", "wait", "diagnostics", "snapshot", "screenshot", "evaluate"} {
+	for _, want := range []string{"hover", "drag", "dialog", "select", "wait", "diagnostics", "snapshot", "screenshot", "evaluate"} {
 		if !enumSet[want] {
 			t.Fatalf("hoxi_browser missing action %q", want)
 		}
 	}
-	if _, hasClear := brProps["clear"]; !hasClear {
-		t.Fatal("hoxi_browser missing clear parameter")
-	}
-	if _, hasTimeout := brProps["timeoutMs"]; !hasTimeout {
-		t.Fatal("hoxi_browser missing timeoutMs parameter")
+	for _, prop := range []string{"clear", "timeoutMs", "state", "waitUntil", "button", "clickCount", "targetSelector", "accept", "annotate", "viewportOnly"} {
+		if _, ok := brProps[prop]; !ok {
+			t.Fatalf("hoxi_browser missing %s parameter", prop)
+		}
 	}
 
 	ciTool, ok := reg.Get("hoxi_code_index")
@@ -204,8 +203,8 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	}
 	ciProps, _ := ciTool.Parameters()["properties"].(map[string]any)
 	ciEnum, _ := ciProps["action"].(map[string]any)["enum"].([]string)
-	if len(ciEnum) != 12 || ciEnum[0] != "map" {
-		t.Fatalf("expected 12 hoxi_code_index actions starting with map, got %v", ciEnum)
+	if len(ciEnum) != 13 || ciEnum[0] != "map" {
+		t.Fatalf("expected 13 hoxi_code_index actions starting with map, got %v", ciEnum)
 	}
 
 	// Verify Anthropic Messages API receives all tool_result blocks BEFORE image media blocks
