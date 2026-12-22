@@ -114,7 +114,7 @@ func isWorkspaceMutatingTool(call ToolCall) bool {
 		}
 		_ = json.Unmarshal(call.Input, &args)
 		act := strings.ToLower(strings.TrimSpace(args.Action))
-		if act == "status" || act == "apps" || act == "wait" {
+		if act == "status" || act == "apps" || act == "wait" || act == "locate" {
 			return false
 		}
 		if (act == "state" || act == "screenshot") && strings.TrimSpace(args.App) == "" {

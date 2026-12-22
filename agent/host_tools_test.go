@@ -162,7 +162,7 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	for _, a := range compActEnum {
 		compActs[a] = true
 	}
-	for _, want := range []string{"wait", "menu", "batch"} {
+	for _, want := range []string{"wait", "locate", "menu", "batch"} {
 		if !compActs[want] {
 			t.Fatalf("hoxi_computer missing %s action: %v", want, compActEnum)
 		}
@@ -170,7 +170,7 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	if secProp, _ := compProps["seconds"].(map[string]any); secProp == nil || secProp["maximum"] != 60 {
 		t.Fatalf("hoxi_computer.seconds schema invalid: %#v", secProp)
 	}
-	for _, prop := range []string{"clear", "coordinateSpace", "modifiers", "annotate", "ocr", "region", "menuPath", "steps"} {
+	for _, prop := range []string{"clear", "coordinateSpace", "modifiers", "target", "refine", "annotate", "ocr", "region", "menuPath", "steps"} {
 		if _, ok := compProps[prop]; !ok {
 			t.Fatalf("hoxi_computer missing %s parameter", prop)
 		}

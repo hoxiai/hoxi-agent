@@ -95,7 +95,7 @@ func (t *hoxiComputerTool) Name() string { return "hoxi_computer" }
 func (t *hoxiComputerTool) Description() string {
 	return "Inspect and control an authorized macOS or Windows desktop app. Pass 'app' only on state/screenshot to request a native confirmation for another running app. " +
 		"Read the specific window before acting. Screenshots overlay numbered Set-of-Mark elementID badges by default (pass annotate=false for raw pixels) and automatically fuse local OS OCR text boxes (role='OCRText') when accessibility controls are sparse (pass ocr=true to force). Pass region={x,y,width,height} on screenshot for a high-resolution zoomed crop. " +
-		"Prefer targeting visible controls via elementID on click, move, scroll, or type; changed controls require a new observation. When using manual coordinates on a screenshot, pass coordinateSpace='image' (pixel coords on the returned screenshot, including zoomed crops) or coordinateSpace='normalized' (0..1000) so Hoxi maps accurately; default is 'window' (original window bounds). " +
+		"Prefer targeting visible controls via elementID on click, move, scroll, or type; changed controls require a new observation. When an unlabeled icon or canvas target has no elementID/OCR text and a BYOK grounding model is configured, use action='locate' with target='<visual description>' (or pass target directly on click/move/scroll/type; optional refine=true for 2x zoom refinement). When using manual coordinates on a screenshot, pass coordinateSpace='image' (pixel coords on the returned screenshot, including zoomed crops) or coordinateSpace='normalized' (0..1000) so Hoxi maps accurately; default is 'window' (original window bounds). " +
 		"Use action='menu' (macOS native AXMenuBar; Windows menus appear directly in window elements) without menuPath to list app menu bar items, or with menuPath=['File','Save'] to trigger a menu command semantically in the background. Use action='batch' with steps (1..8 sequential actions) for deterministic multi-step forms/workflows; batch fails fast if the UI changes and returns a fresh observation. Use modifiers=['Meta'|'Control'|'Alt'|'Shift'] on click for modified clicks. " +
 		"Input requires desktop approval unless continuous input is enabled. Receipts include dispatchTier, changed, and structured diff. observationStatus='observed' includes a fresh observationID; 'unavailable' requires a new read, not a repeat of the action. Use screenshot=true for a post-input JPEG. " +
 		"Use wait (1..60s, default 5) without input with condition kinds element_present/element_absent (match='exact'|'contains'), text_present/text_absent, window_changed, or ui_stable. " +
@@ -119,7 +119,7 @@ func (t *hoxiComputerTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []string{"status", "apps", "state", "screenshot", "wait", "menu", "batch", "focus", "move", "click", "drag", "scroll", "type", "key"},
+				"enum":        []string{"status", "apps", "state", "screenshot", "wait", "locate", "menu", "batch", "focus", "move", "click", "drag", "scroll", "type", "key"},
 				"description": "Desktop action to execute",
 			},
 			"app":             map[string]any{"type": "string", "maxLength": 256, "description": "Target application name, bundleID, or id from action='apps' (only on state/screenshot to request user confirmation)"},
@@ -136,6 +136,8 @@ func (t *hoxiComputerTool) Parameters() map[string]any {
 			"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
 			"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1=single, 2=double, 3=triple)"},
 			"modifiers":       modifiersProp,
+			"target":          map[string]any{"type": "string", "maxLength": 256, "description": "Visual description of a UI target for BYOK visual grounding (on action='locate', or on click/move/scroll/type when no elementID/coordinates are supplied)"},
+			"refine":          map[string]any{"type": "boolean", "description": "Enable or disable 2-stage zoomed Retina/high-DPI refinement for BYOK visual grounding (locate/target)"},
 			"text":            map[string]any{"type": "string", "maxLength": 8192, "description": "Unicode text to type (newlines insert Shift+Enter safely without submitting)"},
 			"key":             map[string]any{"type": "string", "maxLength": 128, "description": "DOM key chord (e.g. Enter, Tab, Escape, Meta+c); also supported on action='type'"},
 			"clear":           map[string]any{"type": "boolean", "description": "Select all and clear existing field text before typing (action='type' only)"},
@@ -192,6 +194,8 @@ func (t *hoxiComputerTool) Parameters() map[string]any {
 						"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
 						"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
 						"modifiers":       modifiersProp,
+						"target":          map[string]any{"type": "string", "maxLength": 256},
+						"refine":          map[string]any{"type": "boolean"},
 						"text":            map[string]any{"type": "string", "maxLength": 8192},
 						"key":             map[string]any{"type": "string", "maxLength": 128},
 						"clear":           map[string]any{"type": "boolean"},
