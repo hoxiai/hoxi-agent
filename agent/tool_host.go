@@ -84,47 +84,110 @@ type hoxiComputerTool struct{}
 func (t *hoxiComputerTool) Name() string { return "hoxi_computer" }
 func (t *hoxiComputerTool) Description() string {
 	return "Inspect and control an authorized macOS or Windows desktop app. Pass 'app' only on state/screenshot to request a native confirmation for another running app. " +
-		"Read the specific window before acting. Each observationID and its elementIDs apply only to the returned windowID. Target a visible control via elementID on click, move, scroll, or type; changed controls require a new observation. Manual coordinates are relative to the original window bounds, not the screenshot pixels. " +
-		"Input requires desktop approval unless continuous input is enabled. inputStatus='dispatched' only means input was sent. observationStatus='observed' includes a fresh observationID; 'unavailable' requires a new read, not a repeat of the action. For partial/uncertain input, inspect before trying again. Use screenshot=true for a post-input JPEG. " +
-		"Use wait (1..60s, default 5) without input to wait for a UI result. Pass condition and windowID to wait for an exact element name to appear/disappear or for a different top visible window of the same app. A matched condition confirms only that UI result; timed_out does not. " +
-		"For type, clear=true replaces existing text; key (e.g. Enter or Tab) follows the text as part of the same action. Newlines are sent as Shift+Enter. Protected apps and password fields are blocked."
+		"Read the specific window before acting. Screenshots overlay numbered Set-of-Mark elementID badges by default (pass annotate=false for raw pixels) and automatically fuse local OS OCR text boxes (role='OCRText') when accessibility controls are sparse (pass ocr=true to force). Pass region={x,y,width,height} on screenshot for a high-resolution zoomed crop. " +
+		"Prefer targeting visible controls via elementID on click, move, scroll, or type; changed controls require a new observation. When using manual coordinates on a screenshot, pass coordinateSpace='image' (pixel coords on the returned screenshot, including zoomed crops) or coordinateSpace='normalized' (0..1000) so Hoxi maps accurately; default is 'window' (original window bounds). " +
+		"Use action='menu' (macOS native AXMenuBar; Windows menus appear directly in window elements) without menuPath to list app menu bar items, or with menuPath=['File','Save'] to trigger a menu command semantically in the background. Use action='batch' with steps (1..8 sequential actions) for deterministic multi-step forms/workflows; batch fails fast if the UI changes and returns a fresh observation. Use modifiers=['Meta'|'Control'|'Alt'|'Shift'] on click for modified clicks. " +
+		"Input requires desktop approval unless continuous input is enabled. Receipts include dispatchTier, changed, and structured diff. observationStatus='observed' includes a fresh observationID; 'unavailable' requires a new read, not a repeat of the action. Use screenshot=true for a post-input JPEG. " +
+		"Use wait (1..60s, default 5) without input with condition kinds element_present/element_absent (match='exact'|'contains'), text_present/text_absent, window_changed, or ui_stable. " +
+		"For type, clear=true replaces existing text; key (e.g. Enter or Tab) follows the text as part of the same action. Protected apps and password fields are blocked."
 }
 func (t *hoxiComputerTool) IsReadOnly() bool { return false }
 func (t *hoxiComputerTool) Parameters() map[string]any {
+	coordSpaceProp := map[string]any{
+		"type":        "string",
+		"enum":        []string{"window", "image", "normalized"},
+		"description": "Coordinate space for manual x/y/endX/endY or region: 'window' (default window bounds), 'image' (screenshot pixel coords, including zoomed crops), or 'normalized' (0..1000)",
+	}
+	modifiersProp := map[string]any{
+		"type":        "array",
+		"maxItems":    4,
+		"items":       map[string]any{"type": "string", "enum": []string{"Control", "Alt", "Shift", "Meta"}},
+		"description": "Modifier keys held during click (e.g. ['Meta'] or ['Shift'])",
+	}
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []string{"status", "apps", "state", "screenshot", "wait", "focus", "move", "click", "drag", "scroll", "type", "key"},
+				"enum":        []string{"status", "apps", "state", "screenshot", "wait", "menu", "batch", "focus", "move", "click", "drag", "scroll", "type", "key"},
 				"description": "Desktop action to execute",
 			},
-			"app":           map[string]any{"type": "string", "maxLength": 256, "description": "Target application name, bundleID, or id from action='apps' (only on state/screenshot to request user confirmation)"},
-			"windowID":      map[string]any{"type": "string", "maxLength": 64, "description": "Window ID from the same observation (required for input and conditional wait)"},
-			"observationID": map[string]any{"type": "string", "maxLength": 64, "description": "Fresh 32-hex observationID from the latest state/screenshot/wait or prior input response"},
-			"elementID":     map[string]any{"type": "integer", "minimum": 1, "maximum": 300, "description": "Accessibility element integer ID (1..300) from state/screenshot/wait to target element center"},
-			"x":             map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Window-relative X coordinate (relative to target window bounds, NOT screen or scaled image pixels)"},
-			"y":             map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Window-relative Y coordinate (relative to target window bounds, NOT screen or scaled image pixels)"},
-			"endX":          map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Drag destination window-relative X coordinate"},
-			"endY":          map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Drag destination window-relative Y coordinate"},
-			"deltaX":        map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000, "description": "Horizontal scroll delta in integer pixels"},
-			"deltaY":        map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000, "description": "Vertical scroll delta in integer pixels"},
-			"button":        map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
-			"clickCount":    map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1=single, 2=double, 3=triple)"},
-			"text":          map[string]any{"type": "string", "maxLength": 8192, "description": "Unicode text to type (newlines insert Shift+Enter safely without submitting)"},
-			"key":           map[string]any{"type": "string", "maxLength": 128, "description": "DOM key chord (e.g. Enter, Tab, Escape, Meta+c); also supported on action='type'"},
-			"clear":         map[string]any{"type": "boolean", "description": "Select all and clear existing field text before typing (action='type' only)"},
-			"seconds":       map[string]any{"type": "number", "minimum": 1, "maximum": 60, "description": "Bounded wait duration in seconds (1..60, default 5; action='wait' only)"},
+			"app":             map[string]any{"type": "string", "maxLength": 256, "description": "Target application name, bundleID, or id from action='apps' (only on state/screenshot to request user confirmation)"},
+			"windowID":        map[string]any{"type": "string", "maxLength": 64, "description": "Window ID from the same observation (required for input, batch, and conditional wait)"},
+			"observationID":   map[string]any{"type": "string", "maxLength": 64, "description": "Fresh 32-hex observationID from the latest state/screenshot/wait or prior input response"},
+			"elementID":       map[string]any{"type": "integer", "minimum": 1, "maximum": 300, "description": "Accessibility or OCR element integer ID (1..300) from state/screenshot/wait (also shown as numbered badges on annotated screenshots)"},
+			"x":               map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Manual X coordinate in coordinateSpace (default: window-relative points)"},
+			"y":               map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Manual Y coordinate in coordinateSpace (default: window-relative points)"},
+			"endX":            map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Drag destination X coordinate in coordinateSpace"},
+			"endY":            map[string]any{"type": "number", "minimum": 0, "maximum": 16384, "description": "Drag destination Y coordinate in coordinateSpace"},
+			"coordinateSpace": coordSpaceProp,
+			"deltaX":          map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000, "description": "Horizontal scroll delta in integer pixels"},
+			"deltaY":          map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000, "description": "Vertical scroll delta in integer pixels"},
+			"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
+			"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1=single, 2=double, 3=triple)"},
+			"modifiers":       modifiersProp,
+			"text":            map[string]any{"type": "string", "maxLength": 8192, "description": "Unicode text to type (newlines insert Shift+Enter safely without submitting)"},
+			"key":             map[string]any{"type": "string", "maxLength": 128, "description": "DOM key chord (e.g. Enter, Tab, Escape, Meta+c); also supported on action='type'"},
+			"clear":           map[string]any{"type": "boolean", "description": "Select all and clear existing field text before typing (action='type' only)"},
+			"seconds":         map[string]any{"type": "number", "minimum": 1, "maximum": 60, "description": "Bounded wait duration in seconds (1..60, default 5; action='wait' only)"},
 			"condition": map[string]any{
 				"type": "object", "required": []string{"kind"}, "additionalProperties": false,
 				"description": "Optional UI postcondition, only for wait. With window_changed, windowID is the previous window.",
 				"properties": map[string]any{
-					"kind": map[string]any{"type": "string", "enum": []string{"element_present", "element_absent", "window_changed"}},
-					"name": map[string]any{"type": "string", "maxLength": 256, "description": "Exact visible element name, required for element_present/element_absent"},
-					"role": map[string]any{"type": "string", "maxLength": 80, "description": "Optional exact accessibility role, for element conditions only"},
+					"kind":  map[string]any{"type": "string", "enum": []string{"element_present", "element_absent", "text_present", "text_absent", "window_changed", "ui_stable"}},
+					"name":  map[string]any{"type": "string", "maxLength": 256, "description": "Target element name or text, required for element_*/text_* conditions"},
+					"role":  map[string]any{"type": "string", "maxLength": 80, "description": "Optional exact accessibility role, for element/text conditions only"},
+					"match": map[string]any{"type": "string", "enum": []string{"exact", "contains"}, "description": "Name matching mode for element_present/element_absent (default 'exact')"},
 				},
 			},
-			"screenshot": map[string]any{"type": "boolean", "description": "Include a fresh JPEG screenshot in the wait or post-input response"},
+			"screenshot": map[string]any{"type": "boolean", "description": "Include a fresh JPEG screenshot in wait, menu, batch, or post-input response"},
+			"annotate":   map[string]any{"type": "boolean", "description": "Overlay numbered Set-of-Mark elementID badges on screenshots (default true for agent calls)"},
+			"ocr":        map[string]any{"type": "boolean", "description": "Force or disable local OS OCR text extraction on screenshots (default: auto when AX controls are sparse)"},
+			"region": map[string]any{
+				"type": "object", "required": []string{"x", "y", "width", "height"}, "additionalProperties": false,
+				"description": "Optional sub-region on screenshot/state to capture a high-resolution zoomed crop (interpreted via coordinateSpace)",
+				"properties": map[string]any{
+					"x":      map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+					"y":      map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+					"width":  map[string]any{"type": "number", "minimum": 1, "maximum": 16384},
+					"height": map[string]any{"type": "number", "minimum": 1, "maximum": 16384},
+				},
+			},
+			"menuPath": map[string]any{
+				"type":        "array",
+				"minItems":    1,
+				"maxItems":    6,
+				"items":       map[string]any{"type": "string", "maxLength": 128},
+				"description": "Menu bar path for action='menu' (e.g. ['File', 'Export...']); omit menuPath to list available menu bar items",
+			},
+			"steps": map[string]any{
+				"type":        "array",
+				"minItems":    1,
+				"maxItems":    8,
+				"description": "Sequential desktop input steps for action='batch' (up to 8 steps sharing observationID and windowID; fails fast on UI mismatch)",
+				"items": map[string]any{
+					"type":                 "object",
+					"required":             []string{"action"},
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"action":          map[string]any{"type": "string", "enum": []string{"focus", "move", "click", "drag", "scroll", "type", "key"}},
+						"elementID":       map[string]any{"type": "integer", "minimum": 1, "maximum": 300},
+						"x":               map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+						"y":               map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+						"endX":            map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+						"endY":            map[string]any{"type": "number", "minimum": 0, "maximum": 16384},
+						"coordinateSpace": coordSpaceProp,
+						"deltaX":          map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000},
+						"deltaY":          map[string]any{"type": "integer", "minimum": -2000, "maximum": 2000},
+						"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
+						"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
+						"modifiers":       modifiersProp,
+						"text":            map[string]any{"type": "string", "maxLength": 8192},
+						"key":             map[string]any{"type": "string", "maxLength": 128},
+						"clear":           map[string]any{"type": "boolean"},
+					},
+				},
+			},
 		},
 		"required": []string{"action"},
 	}

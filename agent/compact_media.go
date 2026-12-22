@@ -166,7 +166,8 @@ func summarizeComputerToolOutput(body string) (string, bool) {
 	obsID, _ := obj["observationID"].(string)
 	winID, _ := obj["windowID"].(string)
 	rawElems, hasElems := obj["elements"].([]any)
-	if obsID == "" && winID == "" && !hasElems {
+	rawMenus, hasMenus := obj["items"].([]any)
+	if obsID == "" && winID == "" && !hasElems && !hasMenus {
 		return "", false
 	}
 	var parts []string
@@ -183,6 +184,14 @@ func summarizeComputerToolOutput(body string) (string, bool) {
 	}
 	if hasElems {
 		parts = append(parts, fmt.Sprintf("elements=%d", len(rawElems)))
+	}
+	if hasMenus {
+		parts = append(parts, fmt.Sprintf("menus=%d", len(rawMenus)))
+	}
+	if doneSteps, ok := obj["completedSteps"].(float64); ok {
+		if totalSteps, ok2 := obj["totalSteps"].(float64); ok2 && totalSteps > 0 {
+			parts = append(parts, fmt.Sprintf("steps=%d/%d", int(doneSteps), int(totalSteps)))
+		}
 	}
 	if completed, ok := obj["completed"].(bool); ok && completed {
 		parts = append(parts, "completed=true")

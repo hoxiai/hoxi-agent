@@ -108,8 +108,9 @@ func isWorkspaceMutatingTool(call ToolCall) bool {
 		return act != "output" && act != "list"
 	case "hoxi_computer":
 		var args struct {
-			Action string `json:"action"`
-			App    string `json:"app"`
+			Action   string   `json:"action"`
+			App      string   `json:"app"`
+			MenuPath []string `json:"menuPath"`
 		}
 		_ = json.Unmarshal(call.Input, &args)
 		act := strings.ToLower(strings.TrimSpace(args.Action))
@@ -117,6 +118,9 @@ func isWorkspaceMutatingTool(call ToolCall) bool {
 			return false
 		}
 		if (act == "state" || act == "screenshot") && strings.TrimSpace(args.App) == "" {
+			return false
+		}
+		if act == "menu" && len(args.MenuPath) == 0 {
 			return false
 		}
 		return true

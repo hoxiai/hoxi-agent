@@ -158,20 +158,22 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 		t.Fatalf("hoxi_computer.clickCount maximum must be 3, got %v", ccProp["maximum"])
 	}
 	compActEnum, _ := compProps["action"].(map[string]any)["enum"].([]string)
-	hasWait := false
+	compActs := make(map[string]bool, len(compActEnum))
 	for _, a := range compActEnum {
-		if a == "wait" {
-			hasWait = true
-		}
+		compActs[a] = true
 	}
-	if !hasWait {
-		t.Fatalf("hoxi_computer missing wait action: %v", compActEnum)
+	for _, want := range []string{"wait", "menu", "batch"} {
+		if !compActs[want] {
+			t.Fatalf("hoxi_computer missing %s action: %v", want, compActEnum)
+		}
 	}
 	if secProp, _ := compProps["seconds"].(map[string]any); secProp == nil || secProp["maximum"] != 60 {
 		t.Fatalf("hoxi_computer.seconds schema invalid: %#v", secProp)
 	}
-	if _, hasClear := compProps["clear"]; !hasClear {
-		t.Fatal("hoxi_computer missing clear parameter")
+	for _, prop := range []string{"clear", "coordinateSpace", "modifiers", "annotate", "ocr", "region", "menuPath", "steps"} {
+		if _, ok := compProps[prop]; !ok {
+			t.Fatalf("hoxi_computer missing %s parameter", prop)
+		}
 	}
 
 	brTool, ok := reg.Get("hoxi_browser")
