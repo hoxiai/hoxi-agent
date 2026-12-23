@@ -253,10 +253,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) error {
 		defer func() { req.OnFinalMessages(withoutClientVideos(msgs)) }()
 	}
 	if req.SubtaskDepth == 0 && effectiveCacheKey != "" {
-		if hasPriorSnap {
-			initialFullSystem := appendSystemPromptSuffix(systemPrompt, systemSuffix)
-			msgs = tokenTracker.SeedFromPriorTurnWithPrune(priorSnap, e.now(), effectiveCacheKey, initialFullSystem, req.WorktreeDir, toolSpecs, contextThresholds, msgs)
-		}
+		msgs = tokenTracker.seedTurnContext(hasPriorSnap, priorSnap, e.now(), effectiveCacheKey, appendSystemPromptSuffix(systemPrompt, systemSuffix), req.WorktreeDir, toolSpecs, contextThresholds, msgs, len(req.History) > 0)
 		defer func() {
 			if snap, ok := tokenTracker.Snapshot(); ok {
 				snap.sessionID = strings.TrimSpace(req.SessionID)

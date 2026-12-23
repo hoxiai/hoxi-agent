@@ -673,3 +673,120 @@ func TestCrossTurnProbePreservesExtendedCacheAndPartialPrefixBeforePruning(t *te
 		t.Fatal("confirmedColdRelay must not trigger cross-turn cache probe")
 	}
 }
+
+func TestColdEngineRestartProbesWarmCacheBeforePruningHistory(t *testing.T) {
+	ws := t.TempDir()
+	// ContextLimit=40,000 / OutputLimit=4,096 => trigger=30,000, hardCap=35,904.
+	// Build history so system + tools + history lands strictly in (trigger, hardCap].
+	largeToolOut := strings.Repeat("func persistedRestartWarmHistoryLine() int { return 42 }\n", 88) // ~5016 bytes (~1337 est tokens)
+	var history []Message
+	history = append(history, Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentText, Text: "Audit service"}}})
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("rst_%d", i)
+		history = append(history,
+			Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: id, Name: "read", Input: json.RawMessage(`{"filePath":"svc.go"}`)}}},
+			Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: id, Text: largeToolOut}}},
+		)
+	}
+
+	var step1Pruned, step2Pruned bool
+	client := &inPlaceCompactionClient{
+		target: llm.StreamTarget{
+			BaseURL:      "https://api.ainode.example/v1",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 40_000, // trigger=30,000, hardCap=35,904
+			OutputLimit:  4096,
+		},
+		reply: func(call int, body map[string]any) (string, error) {
+			raw, _ := json.Marshal(body["messages"])
+			rawStr := string(raw)
+			switch call {
+			case 1:
+				step1Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","function":{"name":"glob","arguments":"{\"pattern\":\"*.go\"}"}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":32000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":31000}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			case 2:
+				step2Pruned = strings.Contains(rawStr, "[tool output pruned:")
+				return strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"Warm cache hit after restart."},"finish_reason":"stop"}],"usage":{"prompt_tokens":32300,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":31800}}}`,
+					`data: [DONE]`,
+				}, "\n") + "\n", nil
+			default:
+				return "", fmt.Errorf("unexpected call %d", call)
+			}
+		},
+	}
+
+	// Sanity check: confirm history alone exceeds trigger=30,000 once system+tools are added,
+	// so Step 1 would definitely prune if cold-restart probing were disabled.
+	eng := NewDefaultEngine(client)
+	thresholds := resolveTurnContextThresholds(client.target)
+	estHist := estimateTokens(history, "")
+	if estHist < 26_000 || estHist > thresholds.hardCapTokens-2_000 {
+		t.Fatalf("test setup out of (trigger, hardCap] band: estHist=%d thresholds=%+v", estHist, thresholds)
+	}
+
+	// Brand-new Engine simulates a Hoxi restart with an empty in-memory turnContextCache.
+	if err := eng.RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_restart_warm_probe",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gpt-6.3-astra",
+		History:     history,
+		UserPrompt:  "Continue after restart",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if step1Pruned || step2Pruned {
+		t.Fatalf("restarted engine with history between trigger and hardCap must probe warm cache before pruning (step1Pruned=%v step2Pruned=%v)", step1Pruned, step2Pruned)
+	}
+
+	// Safety rejection check: if persisted history already exceeds hardCap, Step 1 must still prune/compact.
+	overCapHistory := append([]Message(nil), history...)
+	for i := 20; i < 30; i++ {
+		id := fmt.Sprintf("rst_%d", i)
+		overCapHistory = append(overCapHistory,
+			Message{Role: RoleAssistant, Content: []ContentBlock{{Type: ContentToolUse, ID: id, Name: "read", Input: json.RawMessage(`{"filePath":"svc.go"}`)}}},
+			Message{Role: RoleUser, Content: []ContentBlock{{Type: ContentToolResult, ToolUseID: id, Text: largeToolOut}}},
+		)
+	}
+	var overCapPruned bool
+	overCapClient := &inPlaceCompactionClient{
+		target: llm.StreamTarget{
+			BaseURL:      "https://api.ainode.example/v1",
+			Protocol:     llm.ProtocolOpenAI,
+			HasEndpoint:  true,
+			ContextLimit: 40_000,
+			OutputLimit:  4096,
+		},
+		reply: func(call int, body map[string]any) (string, error) {
+			raw, _ := json.Marshal(body["messages"])
+			if strings.Contains(string(raw), "[tool output pruned:") || strings.Contains(string(raw), "<context_checkpoint>") {
+				overCapPruned = true
+			}
+			return strings.Join([]string{
+				`data: {"choices":[{"delta":{"content":"Bounded over-cap history."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20000,"completion_tokens":15}}`,
+				`data: [DONE]`,
+			}, "\n") + "\n", nil
+		},
+	}
+	if err := NewDefaultEngine(overCapClient).RunTurn(context.Background(), TurnRequest{
+		SessionID:   "ses_restart_over_cap",
+		WorktreeDir: ws,
+		Mode:        "build",
+		ProviderID:  "ainode-pro",
+		ModelID:     "gpt-6.3-astra",
+		History:     overCapHistory,
+		UserPrompt:  "Continue",
+	}); err != nil {
+		t.Fatalf("over-cap RunTurn failed: %v", err)
+	}
+	if !overCapPruned {
+		t.Fatal("expected over-hardCap restarted history to still prune or compact on Step 1")
+	}
+}

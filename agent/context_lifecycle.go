@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hoxiai/hoxi-agent/llm"
 )
@@ -137,6 +138,29 @@ func shouldProbeCrossTurnCache(snap turnContextSnapshot, prev, cur prefixFingerp
 		return false
 	}
 	return len(prev.msgHashes) > 0 && len(cur.msgHashes) > 0 && prev.msgHashes[0] == cur.msgHashes[0]
+}
+
+func (t *contextTokenTracker) seedTurnContext(
+	hasPriorSnap bool,
+	priorSnap turnContextSnapshot,
+	now time.Time,
+	cacheKey, fullSystem, worktreeDir string,
+	toolSpecs []ToolSpec,
+	thresholds turnContextThresholds,
+	msgs []Message,
+	hasHistory bool,
+) []Message {
+	if hasPriorSnap {
+		return t.SeedFromPriorTurnWithPrune(priorSnap, now, cacheKey, fullSystem, worktreeDir, toolSpecs, thresholds, msgs)
+	}
+	// After a process restart or when resuming an existing long session from
+	// disk, the in-memory snapshot cache is empty even though an upstream
+	// extended prompt cache may still be warm. Defer in-place pruning for Step 1
+	// while within hardCapTokens so the first request can probe that cache.
+	if hasHistory && t != nil {
+		t.probeCrossTurnCache = true
+	}
+	return msgs
 }
 
 // shouldDeferPruneForWarmCache preserves strict append-only history prefixes on
