@@ -101,15 +101,20 @@ func nativeGuidanceForTools(effectiveMode string, subtaskDepth int, cfgDoc map[s
 	eager := isEagerHostToolLoading(cfgDoc)
 	hostHint := ""
 	safety := hoxiUntrustedDataSafetyRule
+	hasBrowser := slices.Contains(names, "hoxi_browser")
 	if eager {
-		if slices.Contains(names, "hoxi_browser") {
+		if hasBrowser {
 			safety += "\n" + hoxiBrowserSafetyRule
+			hostHint += "\n- For interactive web browsing, SPA/JS-rendered pages, local dev servers (localhost/127.0.0.1), signed-in sessions/Chrome Link, page screenshots, or console/network diagnostics, prefer hoxi_browser over bash Playwright/Chrome scripts, hoxi_computer, or third-party browser skills (use websearch for public search and webfetch for static public pages)."
 		}
 		if slices.Contains(names, "hoxi_computer") {
 			safety += "\n" + hoxiComputerSafetyRule
 		}
 	} else if len(names) != 0 {
 		hostHint = "\n- In Build mode, optional host tools (" + strings.Join(names, ", ") + ") are loaded on demand: call load_host_tool with the tool name first to expose its parameters, then invoke it via call_host_tool(name, args)."
+		if hasBrowser {
+			hostHint += "\n- For interactive web browsing, SPA/JS-rendered pages, local dev servers (localhost/127.0.0.1), signed-in sessions/Chrome Link, page screenshots, or console/network diagnostics, prefer hoxi_browser (call load_host_tool('hoxi_browser') first) over bash Playwright/Chrome scripts, hoxi_computer, or third-party browser skills (use websearch for public search and webfetch for static public pages)."
+		}
 	}
 	if workflow != "" {
 		return "<native_agent_guidelines>\n" + workflow + hostHint + "\n</native_agent_guidelines>\n\n<hoxi_tool_safety>\n" + safety + "\n</hoxi_tool_safety>"

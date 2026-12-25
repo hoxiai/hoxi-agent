@@ -70,3 +70,32 @@ func TestWorkflowGuidanceChildAndResume(t *testing.T) {
 		t.Fatalf("child requests=%d", len(stream.stepRequests))
 	}
 }
+
+func TestNativeBrowserPriorityGuidanceRespectsAllowedHostTools(t *testing.T) {
+	t.Setenv("HOXI_HOME", t.TempDir())
+	reg := newToolRegistry()
+	eng := &Engine{registry: reg}
+	ws := t.TempDir()
+
+	// Default Build mode (on-demand): instructs loading hoxi_browser.
+	defaultPrompt, _ := eng.assembleSystemPrompt(TurnRequest{WorktreeDir: ws}, "", "", "build", nil, llm.StreamTarget{})
+	if !strings.Contains(defaultPrompt, "prefer hoxi_browser (call load_host_tool('hoxi_browser') first)") {
+		t.Fatalf("on-demand build prompt missing hoxi_browser priority hint:\n%s", defaultPrompt)
+	}
+
+	// Eager loading: instructs preferring hoxi_browser directly.
+	eagerPrompt, _ := eng.assembleSystemPrompt(TurnRequest{WorktreeDir: ws}, "", "", "build", map[string]any{"hostToolLoading": "eager"}, llm.StreamTarget{})
+	if !strings.Contains(eagerPrompt, "prefer hoxi_browser over") {
+		t.Fatalf("eager build prompt missing hoxi_browser priority hint:\n%s", eagerPrompt)
+	}
+
+	// Restricting optional host tools to exclude hoxi_browser omits the hint.
+	restricted := TurnRequest{WorktreeDir: ws}
+	if err := restricted.SetAllowedHostTools([]string{"hoxi_image"}); err != nil {
+		t.Fatal(err)
+	}
+	noBrowserPrompt, _ := eng.assembleSystemPrompt(restricted, "", "", "build", nil, llm.StreamTarget{})
+	if strings.Contains(noBrowserPrompt, "prefer hoxi_browser") {
+		t.Fatalf("restricted host tool scope leaked hoxi_browser hint:\n%s", noBrowserPrompt)
+	}
+}
