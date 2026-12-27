@@ -8,23 +8,19 @@ import (
 
 const readOverlapPrefix = "[Repeated lines "
 
-// For an anchored estimate or a read's recency window, only the uninterrupted
-// run of read batches touching the start of the window can affect the result.
-// A non-read step or a user turn breaks the dependency; no session cache needed.
+// Include the calling batch even if start points at its result. Only reads
+// and index lookups depend on earlier source; grep projection is self-contained.
 func projectReadTail(msgs []Message, start int) []Message {
-	for i := max(1, start); i < len(msgs); i++ {
-		if msgs[i].Role != RoleUser || !hasToolResultBlocks(msgs[i]) || !hasReadSourceCall(msgs[i-1]) {
-			continue
-		}
-		from := min(start, i-1)
-		if i-1 <= start {
-			for from >= 2 && msgs[from-1].Role == RoleUser && hasToolResultBlocks(msgs[from-1]) && hasReadSourceCall(msgs[from-2]) {
-				from -= 2
-			}
-		}
-		return projectReadOverlaps(msgs[from:])[start-from:]
+	from := start
+	if start > 0 && start < len(msgs) && msgs[start].Role == RoleUser && hasToolResultBlocks(msgs[start]) && msgs[start-1].Role == RoleAssistant {
+		from--
 	}
-	return msgs[start:]
+	if from < len(msgs) && hasReadSourceCall(msgs[from]) {
+		for from >= 2 && msgs[from-1].Role == RoleUser && hasToolResultBlocks(msgs[from-1]) && hasReadSourceCall(msgs[from-2]) {
+			from -= 2
+		}
+	}
+	return projectReadOverlaps(msgs[from:])[start-from:]
 }
 
 func hasReadSourceCall(msg Message) bool {
@@ -54,6 +50,12 @@ func projectReadOverlaps(msgs []Message) []Message {
 		}
 		var sources map[string]string
 		var rewritten []ContentBlock
+		replaceText := func(idx int, text string) {
+			if rewritten == nil {
+				rewritten = append([]ContentBlock(nil), msgs[i].Content...)
+			}
+			rewritten[idx].Text = text
+		}
 		j := 0
 		for _, call := range msgs[i-1].Content {
 			if call.Type != ContentToolUse {
@@ -65,28 +67,36 @@ func projectReadOverlaps(msgs []Message) []Message {
 			}
 			idx := j
 			j++
-			path, text := overlapSource(call, msgs[i].Content[idx])
+			result := msgs[i].Content[idx]
+			if result.Type != ContentToolResult || result.IsError || call.ID == "" || result.ToolUseID != call.ID {
+				previous, sources = nil, nil
+				continue
+			}
+			if compact, ok := compactRepeatedToolText(call, result.Text); ok {
+				replaceText(idx, compact)
+				// Never use a reformatted block as proof that numbered source was delivered.
+				previous, sources = nil, nil
+				continue
+			}
+			path, text := overlapSource(call, result)
 			if path == "" {
 				// Do not refer back across a mutation, error or unknown tool.
 				previous, sources = nil, nil
 				continue
 			}
-			if call.Name == "read" {
-				prior, sameBatch := sources[path]
-				if !sameBatch {
-					prior = previous[path]
-				}
-				if compact, ok := foldReadOverlap(prior, text, sameBatch); ok {
-					if rewritten == nil {
-						rewritten = append([]ContentBlock(nil), msgs[i].Content...)
-					}
-					rewritten[idx].Text = compact
-					// Neither a sibling nor the next step may reuse this
-					// source again: an explicit re-read must be delivered.
-					delete(sources, path)
-					delete(previous, path)
-					continue
-				}
+			prior, sameBatch := sources[path]
+			if !sameBatch {
+				prior = previous[path]
+			}
+			if compact, ok := foldReadOverlap(prior, text, sameBatch); ok {
+				// Index results have a file/symbol header before their numbered source
+				// and can carry callers, callees and tests after it. Keep both intact.
+				replaceText(idx, result.Text[:len(result.Text)-len(text)]+compact)
+				// Neither a sibling nor the next step may reuse this
+				// source again: an explicit re-read must be delivered.
+				delete(sources, path)
+				delete(previous, path)
+				continue
 			}
 			if sources == nil {
 				sources = make(map[string]string)
@@ -112,8 +122,7 @@ func projectReadOverlaps(msgs []Message) []Message {
 
 func overlapSource(call, result ContentBlock) (string, string) {
 	text := result.Text
-	if result.Type != ContentToolResult || result.IsError || call.ID == "" || result.ToolUseID != call.ID ||
-		len(text) < minUnchangedReadDedupBytes || (call.Name != "read" && !isCodeIndexLineSourceTool(call.Name, call.Input)) {
+	if len(text) < minUnchangedReadDedupBytes || (call.Name != "read" && !isCodeIndexLineSourceTool(call.Name, call.Input)) {
 		return "", ""
 	}
 	if strings.Contains(text, "bytes truncated") || strings.Contains(text, "bytes omitted on line") {
@@ -125,13 +134,11 @@ func overlapSource(call, result ContentBlock) (string, string) {
 		if !ok || strings.Contains(header, "[truncated]") {
 			return "", ""
 		}
-		if path != "" {
-			if !strings.HasPrefix(header, "# "+path+":") {
-				return "", ""
-			}
-		} else {
-			path = parseCodeIndexHeaderPath(header)
+		headerPath := parseCodeIndexHeaderPath(header)
+		if path != "" && path != headerPath {
+			return "", ""
 		}
+		path = headerPath
 		text = body
 	}
 	if path == "" || text == "" || text[0] < '1' || text[0] > '9' {

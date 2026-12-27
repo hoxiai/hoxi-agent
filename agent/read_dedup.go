@@ -239,20 +239,29 @@ func tryBuildUnchangedReadNotice(
 			case msg.Role == RoleUser && b.Type == ContentToolResult && pending[b.ToolUseID] != 0:
 				kind := pending[b.ToolUseID]
 				delete(pending, b.ToolUseID)
-				if b.IsError || strings.TrimSpace(b.Text) == "" {
+				if b.IsError || strings.TrimSpace(b.Text) == "" || strings.HasPrefix(b.Text, "[tool output pruned:") {
 					continue
 				}
-				notice := strings.HasPrefix(b.Text, unchangedReadNoticePrefix) || strings.HasPrefix(b.Text, readOverlapPrefix)
-				if kind == pendingRead {
-					latestWasNotice = notice
+				if kind == pendingIndexAnyPath && !codeIndexOutputMatchesTarget(worktreeDir, targetKey, b.Text) {
+					continue
 				}
-				if !notice && !strings.HasPrefix(b.Text, "[tool output pruned:") {
-					if kind == pendingIndexAnyPath && !codeIndexOutputMatchesTarget(worktreeDir, targetKey, b.Text) {
-						continue
+				body := b.Text
+				if kind != pendingRead {
+					// A projected index lookup keeps its header before the overlap
+					// notice. A subsequent explicit read must restore the full range.
+					if header, source, ok := strings.Cut(body, "\n"); ok && parseCodeIndexHeaderPath(header) != "" {
+						body = source
 					}
-					if containsExactLineBlock(b.Text, renderedLines) {
-						lastMatchedIdx = msgIdx
-					}
+				}
+				if strings.HasPrefix(body, unchangedReadNoticePrefix) || strings.HasPrefix(body, readOverlapPrefix) {
+					latestWasNotice = true
+					continue
+				}
+				if kind == pendingRead {
+					latestWasNotice = false
+				}
+				if containsExactLineBlock(body, renderedLines) {
+					lastMatchedIdx = msgIdx
 				}
 			}
 		}

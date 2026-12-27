@@ -189,6 +189,7 @@ func resolveTurnContextThresholds(target llm.StreamTarget) turnContextThresholds
 type prefixFingerprint struct {
 	valid          bool
 	systemHash     [32]byte
+	systemSections systemSectionHashes
 	toolsHash      [32]byte
 	cacheKeyHash   [32]byte
 	mediaOmissions []int
@@ -712,6 +713,7 @@ func classifyPrefixCacheChange(prev, cur prefixFingerprint) (cause string, share
 	}
 	if prev.systemHash != cur.systemHash {
 		reasons = append(reasons, "system_changed")
+		reasons = append(reasons, prev.systemSections.changes(cur.systemSections)...)
 	}
 	if prev.toolsHash != cur.toolsHash {
 		reasons = append(reasons, "tools_changed")
@@ -750,6 +752,11 @@ func (t *contextTokenTracker) ObservePrefixCacheStability(
 	totalInput := u.Input + u.CacheRead + u.CacheWrite
 	cur := computePrefixFingerprint(cacheKey, fullSystem, toolSpecs, sentMsgs, u.CacheRead)
 	prev := t.lastFingerprint
+	if prev.valid && prev.systemHash == cur.systemHash {
+		cur.systemSections = prev.systemSections
+	} else {
+		cur.systemSections = fingerprintSystemSections(fullSystem)
+	}
 	t.lastFingerprint = cur
 	if u.ReportedCacheInput == 0 {
 		// History replay and token calibration still need this fingerprint.
