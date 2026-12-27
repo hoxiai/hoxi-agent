@@ -156,6 +156,7 @@ func (e *Engine) executeToolCalls(
 		tc.Steer = req.Steer
 		parentReq := req
 		parentReq.Mode = origMode
+		_, tc.taskPermissionInRunner = e.registry.(*BuiltinToolRegistry)
 		tc.RunSubtask = func(subCtx context.Context, subReq SubtaskRequest) (SubtaskResult, error) {
 			return e.runSubtask(subCtx, parentReq, req.Mode, agentMap, cfgDoc, subReq, emit)
 		}

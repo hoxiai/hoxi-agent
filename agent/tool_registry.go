@@ -172,7 +172,10 @@ func (r *BuiltinToolRegistry) Execute(
 		return ToolOutput{Title: call.Name, Output: fmt.Sprintf("tool %s is disabled inside subagents", call.Name), IsError: true}, fmt.Errorf("tool %s is disabled inside subagents", call.Name)
 	}
 	var patch *preparedPatch
-	if permHook != nil {
+	// Only the engine-owned built-in task defers the same hook to runSubtask
+	// so approval sees the effective role and model, not an untrusted hint.
+	_, nativeTask := t.(*subtaskTool)
+	if permHook != nil && !(nativeTask && tc.taskPermissionInRunner) {
 		request := PermissionRequest{
 			SessionID: tc.SessionID,
 			CallID:    call.ID,

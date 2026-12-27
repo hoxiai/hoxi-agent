@@ -9,6 +9,31 @@ import (
 
 type subtaskTool struct{}
 
+// Approve the resolved destination once, before the first child request. The
+// model and even the role in the original arguments can be wrong on resume.
+func approveSubtask(ctx context.Context, parent TurnRequest, req SubtaskRequest, res SubtaskResult, ask bool) error {
+	args := map[string]any{
+		"subagent_type": res.SubagentType,
+		"description":   req.Description,
+		"prompt":        req.Prompt,
+		"model":         res.ProviderID + "/" + res.ModelID,
+	}
+	if req.ResumeID != "" {
+		args["resume"] = req.ResumeID
+	}
+	if req.Fresh {
+		args["fresh"] = true
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	return parent.PermissionHook(ctx, PermissionRequest{
+		SessionID: parent.SessionID, CallID: req.ParentCallID, ToolName: "task",
+		Input: raw, IsRead: !ask, ForceAsk: ask,
+	})
+}
+
 func (t *subtaskTool) Name() string     { return "task" }
 func (t *subtaskTool) IsReadOnly() bool { return true }
 func (t *subtaskTool) Description() string {
@@ -32,7 +57,7 @@ func (t *subtaskTool) Parameters() map[string]any {
 			},
 			"model": map[string]any{
 				"type":        "string",
-				"description": "Optional override ('providerID/modelID', 'modelID', or 'economy'/'fast')",
+				"description": "Omit by default. Optional model hint for unbound roles only ('providerID/modelID', 'modelID', or 'economy'/'fast'); cannot override a configured role or executor model.",
 			},
 			"resume": map[string]any{
 				"type":        "string",

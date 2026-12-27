@@ -25,6 +25,44 @@ func evalTaskPolicyValue(raw any, targetSubagent string) string {
 	return llm.EvalWildcardPolicy(raw, targetSubagent)
 }
 
+func subtaskProviderDisabled(cfg map[string]any, provider string) bool {
+	switch ids := cfg["disabled_providers"].(type) {
+	case []any:
+		for _, raw := range ids {
+			if id, ok := raw.(string); ok && strings.EqualFold(strings.TrimSpace(id), provider) {
+				return true
+			}
+		}
+	case []string:
+		for _, id := range ids {
+			if strings.EqualFold(strings.TrimSpace(id), provider) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SetSubtaskTransport lets a host supply a model-only transport for a configured
+// role. A nil pair selects the usual HTTP client. Never consult this hook for
+// model-generated hints: those must not opt into host-side process execution.
+func (r *TurnRequest) SetSubtaskTransport(resolve func(role, provider, model string) (llm.StreamClient, DriverFactory, error)) {
+	r.subtaskTransport = resolve
+}
+
+type subtaskTransportResolver func(role, provider, model string) (llm.StreamClient, DriverFactory, error)
+
+func (e *Engine) forSubtaskTransport(stream llm.StreamClient, drivers DriverFactory) *Engine {
+	// Keep all tools, scopes and permission hooks on the native path. Don't copy
+	// engine mutexes or share protocol caches between unrelated transports.
+	child := NewEngine(stream, drivers, e.registry, e.compact)
+	child.defaultCompact, child.customSystemPrompt = e.defaultCompact, e.customSystemPrompt
+	child.includeEnvironment, child.disableProjectConfig = e.includeEnvironment, e.disableProjectConfig
+	child.onDiagnostic = e.onDiagnostic
+	child.SetStepRetryDelays(nil)
+	return child
+}
+
 func (e *Engine) resolveSubtaskModel(
 	parent TurnRequest,
 	subType string,
@@ -32,7 +70,49 @@ func (e *Engine) resolveSubtaskModel(
 	hasSpec bool,
 	callModel string,
 	cfgDoc map[string]any,
-) (providerID, modelID, routing string) {
+) (providerID, modelID, routing string, engine *Engine, err error) {
+	// A configured destination is a binding, not a hint. Neither the parent
+	// LLM's task arguments nor a saved thread may redirect it.
+	var binding, source string
+	if isOrchestratorActive(parent) && strings.EqualFold(subType, "executor") {
+		binding = strings.TrimSpace(parent.Orchestrator.ExecutorProviderID) + "/" + strings.TrimSpace(parent.Orchestrator.ExecutorModelID)
+		source = "orchestrator_executor"
+	} else if hasSpec && strings.TrimSpace(spec.Model) != "" {
+		binding, source = strings.TrimSpace(spec.Model), "agent_config"
+	}
+	if binding != "" {
+		p, m := llm.SplitModelRef(binding)
+		if p == "" {
+			p = parent.ProviderID
+		}
+		if p == "" || m == "" || strings.HasPrefix(m, "/") || strings.HasSuffix(m, "/") || strings.ContainsAny(p+m, "\r\n\t ") {
+			return p, m, source, nil, fmt.Errorf("invalid configured model %q for subagent %q", binding, subType)
+		}
+		if subtaskProviderDisabled(cfgDoc, p) {
+			return p, m, source, nil, fmt.Errorf("subagent %q configured model %s: provider is disabled", subType, binding)
+		}
+		if source == "agent_config" && parent.subtaskTransport != nil {
+			stream, drivers, resolveErr := parent.subtaskTransport(subType, p, m)
+			if resolveErr != nil {
+				return p, m, source, nil, fmt.Errorf("subagent %q configured model %s: %w", subType, binding, resolveErr)
+			}
+			if stream != nil || drivers != nil {
+				if stream == nil || drivers == nil {
+					return p, m, source, nil, fmt.Errorf("incomplete model transport for subagent %q", subType)
+				}
+				e = e.forSubtaskTransport(stream, drivers)
+			}
+		}
+		if e.stream != nil {
+			if t := e.stream.ResolveStreamTarget(p, m); t.HasEndpoint && t.ProviderID != "" && t.ModelID != "" {
+				return t.ProviderID, t.ModelID, source, e, nil
+			}
+		}
+		if source == "orchestrator_executor" {
+			return p, m, source, nil, fmt.Errorf("orchestrator executor model %s has no configured HTTP endpoint", binding)
+		}
+		return p, m, source, nil, fmt.Errorf("subagent %q model %s has no configured HTTP endpoint or host transport; check its dedicated model in Settings", subType, binding)
+	}
 	tryRef := func(raw string, allowAlias bool) (llm.StreamTarget, string, bool) {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || e.stream == nil {
@@ -78,36 +158,25 @@ func (e *Engine) resolveSubtaskModel(
 	if callModel != "" {
 		if t, aliasSrc, ok := tryRef(callModel, true); ok {
 			if aliasSrc != "" {
-				return t.ProviderID, t.ModelID, aliasSrc
+				return t.ProviderID, t.ModelID, aliasSrc, e, nil
 			}
-			return t.ProviderID, t.ModelID, "call_override"
-		}
-	}
-	if isOrchestratorActive(parent) && strings.EqualFold(subType, "executor") {
-		execRef := strings.TrimSpace(parent.Orchestrator.ExecutorProviderID) + "/" + strings.TrimSpace(parent.Orchestrator.ExecutorModelID)
-		if t, _, ok := tryRef(execRef, false); ok {
-			return t.ProviderID, t.ModelID, "orchestrator_executor"
-		}
-	}
-	if hasSpec && strings.TrimSpace(spec.Model) != "" {
-		if t, _, ok := tryRef(spec.Model, false); ok {
-			return t.ProviderID, t.ModelID, "agent_config"
+			return t.ProviderID, t.ModelID, "call_override", e, nil
 		}
 	}
 	if isOrchestratorActive(parent) && (strings.EqualFold(subType, "general") || strings.EqualFold(subType, "explore") || strings.EqualFold(subType, "scout")) {
 		execRef := strings.TrimSpace(parent.Orchestrator.ExecutorProviderID) + "/" + strings.TrimSpace(parent.Orchestrator.ExecutorModelID)
 		if t, _, ok := tryRef(execRef, false); ok {
-			return t.ProviderID, t.ModelID, "orchestrator_executor"
+			return t.ProviderID, t.ModelID, "orchestrator_executor", e, nil
 		}
 	}
 	if strings.EqualFold(subType, "general") && cfgDoc != nil {
 		if legacy, ok := cfgDoc["subagent_model"].(string); ok && strings.TrimSpace(legacy) != "" {
 			if t, _, ok := tryRef(legacy, false); ok {
-				return t.ProviderID, t.ModelID, "legacy_config"
+				return t.ProviderID, t.ModelID, "legacy_config", e, nil
 			}
 		}
 	}
-	return parent.ProviderID, parent.ModelID, "inherit_parent"
+	return parent.ProviderID, parent.ModelID, "inherit_parent", e, nil
 }
 
 func (e *Engine) runSubtask(
@@ -188,27 +257,9 @@ func (e *Engine) runSubtask(
 		}()
 	}
 
-	if decision == "ask" {
-		if parent.PermissionHook == nil {
-			err := fmt.Errorf("subagent %q requires explicit approval by task permission policy", subType)
-			return SubtaskResult{Summary: err.Error(), SubagentType: subType, ReadOnly: childReadOnly}, err
-		}
-		rawAsk, _ := json.Marshal(map[string]any{
-			"subagent_type": subType,
-			"description":   req.Description,
-			"prompt":        req.Prompt,
-			"model":         req.Model,
-		})
-		if err := parent.PermissionHook(ctx, PermissionRequest{
-			SessionID: parent.SessionID,
-			CallID:    req.ParentCallID,
-			ToolName:  "task",
-			Input:     rawAsk,
-			IsRead:    false,
-			ForceAsk:  true,
-		}); err != nil {
-			return SubtaskResult{Summary: err.Error(), SubagentType: subType, ReadOnly: childReadOnly}, err
-		}
+	if decision == "ask" && parent.PermissionHook == nil {
+		err := fmt.Errorf("subagent %q requires explicit approval by task permission policy", subType)
+		return SubtaskResult{Summary: err.Error(), SubagentType: subType, ReadOnly: childReadOnly}, err
 	}
 
 	if isOrchExecutor && resumed == nil && !req.Fresh && strings.TrimSpace(req.ResumeID) == "" {
@@ -221,21 +272,9 @@ func (e *Engine) runSubtask(
 	if strings.TrimSpace(modelOverride) == "" && resumed != nil && resumed.ProviderID != "" && resumed.ModelID != "" {
 		modelOverride = resumed.ProviderID + "/" + resumed.ModelID
 	}
-	childProv, childModel, routeSource := e.resolveSubtaskModel(parent, subType, spec, hasSpec, modelOverride, cfgDoc)
+	childProv, childModel, routeSource, childEngine, routeErr := e.resolveSubtaskModel(parent, subType, spec, hasSpec, modelOverride, cfgDoc)
 	if resumed != nil && strings.TrimSpace(req.Model) == "" && routeSource == "call_override" {
-		if isOrchExecutor {
-			routeSource = "orchestrator_executor"
-		} else {
-			routeSource = "resumed"
-		}
-	}
-	if isOrchExecutor && strings.TrimSpace(req.Model) == "" && routeSource != "orchestrator_executor" {
-		err := fmt.Errorf(
-			"orchestrator executor model %s/%s has no configured HTTP endpoint",
-			strings.TrimSpace(parent.Orchestrator.ExecutorProviderID),
-			strings.TrimSpace(parent.Orchestrator.ExecutorModelID),
-		)
-		return SubtaskResult{Summary: err.Error(), SubagentType: subType, ReadOnly: childReadOnly}, err
+		routeSource = "resumed"
 	}
 	res := SubtaskResult{
 		SubagentType: subType,
@@ -243,6 +282,22 @@ func (e *Engine) runSubtask(
 		ModelID:      childModel,
 		Routing:      routeSource,
 		ReadOnly:     childReadOnly,
+	}
+	if routeErr != nil {
+		res.Summary = routeErr.Error()
+		return res, routeErr
+	}
+	// Check the concrete target too (auto selectors, hints and saved threads).
+	if subtaskProviderDisabled(cfgDoc, childProv) {
+		err := fmt.Errorf("subagent %q model %s/%s: provider is disabled", subType, childProv, childModel)
+		res.Summary = err.Error()
+		return res, err
+	}
+	if parent.PermissionHook != nil {
+		if err := approveSubtask(ctx, parent, req, res, decision == "ask"); err != nil {
+			res.Summary = err.Error()
+			return res, err
+		}
 	}
 
 	// Inherit the parent's lifetime, including Stop and any caller deadline.
@@ -469,7 +524,7 @@ func (e *Engine) runSubtask(
 		}
 	}
 
-	subErr := e.RunTurn(subCtx, childReq)
+	subErr := childEngine.RunTurn(subCtx, childReq)
 	if parent.FileRevisions != nil {
 		parent.FileRevisions.MergeChildObservations(childRevisions)
 	}

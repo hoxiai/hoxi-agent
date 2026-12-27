@@ -207,6 +207,7 @@ func TestSubtaskAskPolicyTriggersPermissionHook(t *testing.T) {
 					"subagent_type": "explore",
 					"description":   "gated explore",
 					"prompt":        "Check sensitive module",
+					"model":         "other/ignored",
 				})
 				return strings.Join([]string{
 					`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_ask","function":{"name":"task","arguments":` + quoteJSON(string(args)) + `}}]}}]}`,
@@ -218,7 +219,7 @@ func TestSubtaskAskPolicyTriggersPermissionHook(t *testing.T) {
 		},
 	}
 
-	askedExplicitApproval := false
+	var approvals []agent.PermissionRequest
 	var toolErrs []string
 	eng := agent.NewDefaultEngine(sc)
 	err := eng.RunTurn(context.Background(), agent.TurnRequest{
@@ -230,14 +231,15 @@ func TestSubtaskAskPolicyTriggersPermissionHook(t *testing.T) {
 		UserPrompt:  "Delegate with ask policy",
 		MCPConfig: func() map[string]any {
 			return map[string]any{
+				"agent": map[string]any{"explore": map[string]any{"model": "chosen/actual"}},
 				"permission": map[string]any{
 					"task": "ask",
 				},
 			}
 		},
 		PermissionHook: func(_ context.Context, req agent.PermissionRequest) error {
-			if req.ToolName == "task" && !req.IsRead {
-				askedExplicitApproval = true
+			if req.ToolName == "task" {
+				approvals = append(approvals, req)
 				return fmt.Errorf("user declined subagent delegation")
 			}
 			return nil
@@ -251,8 +253,12 @@ func TestSubtaskAskPolicyTriggersPermissionHook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if !askedExplicitApproval {
-		t.Fatal("expected permission.task=ask to invoke PermissionHook with IsRead=false")
+	if len(approvals) != 1 || !approvals[0].ForceAsk || approvals[0].IsRead || len(sc.calls) != 2 {
+		t.Fatalf("expected a single explicit task approval and no child execution, got %+v and %d requests", approvals, len(sc.calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal(approvals[0].Input, &args); err != nil || args["model"] != "chosen/actual" {
+		t.Fatalf("task approval did not show the bound destination: %s (%v)", approvals[0].Input, err)
 	}
 	if len(toolErrs) != 1 || !strings.Contains(toolErrs[0], "user declined subagent delegation") {
 		t.Fatalf("expected user rejection error on task tool, got %v", toolErrs)

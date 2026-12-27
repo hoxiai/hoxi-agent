@@ -64,8 +64,8 @@ func TestSubtaskEconomyIsExplicitOptIn(t *testing.T) {
 		{"economy", "economy-model", "call_economy"},
 		{"fast", "economy-model", "call_economy"},
 	} {
-		p, m, route := eng.resolveSubtaskModel(parent, "explore", llm.AgentSpec{}, false, tc.override, nil)
-		if p != "chosen" || m != tc.wantModel || route != tc.wantRoute {
+		p, m, route, engine, err := eng.resolveSubtaskModel(parent, "explore", llm.AgentSpec{}, false, tc.override, nil)
+		if err != nil || engine != eng || p != "chosen" || m != tc.wantModel || route != tc.wantRoute {
 			t.Fatalf("override %q: %s/%s (%s)", tc.override, p, m, route)
 		}
 	}

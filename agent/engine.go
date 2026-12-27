@@ -32,6 +32,7 @@ type TurnRequest struct {
 	relaxedScreenshotBudget bool
 	commandLogs             *turnCommandLogs
 	writeSubtaskGuard       *writeSubtaskRelayGuard
+	subtaskTransport        subtaskTransportResolver
 	SessionID               string
 	CacheKey                string
 	WorktreeDir             string
