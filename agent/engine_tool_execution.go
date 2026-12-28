@@ -184,6 +184,7 @@ func (e *Engine) executeToolCalls(
 			PartID:   partIDs[i],
 			CallID:   c.ID,
 			ToolName: c.Name,
+			Title:    initialToolEventTitle(c.Name, inputMap),
 			Input:    inputMap,
 			Metadata: meta,
 		})
@@ -265,6 +266,7 @@ func (e *Engine) runSingleTool(
 			baseMeta["blockOrder"] = call.BlockOrder
 		}
 	}
+	initialTitle := initialToolEventTitle(call.Name, inputMap)
 	callTC.OnToolOutput = func(partial string) {
 		if strings.TrimSpace(partial) == "" {
 			return
@@ -280,6 +282,7 @@ func (e *Engine) runSingleTool(
 			PartID:   partID,
 			CallID:   call.ID,
 			ToolName: call.Name,
+			Title:    initialTitle,
 			Input:    inputMap,
 			Metadata: meta,
 		})
@@ -290,6 +293,7 @@ func (e *Engine) runSingleTool(
 		PartID:   partID,
 		CallID:   call.ID,
 		ToolName: call.Name,
+		Title:    initialTitle,
 		Input:    inputMap,
 		Metadata: baseMeta,
 	})
@@ -375,13 +379,19 @@ func (e *Engine) runSingleTool(
 			mergedMeta = cloneToolMetaWithNotice(mergedMeta, trailingNotice)
 			out.Output = appendToolOutputNotice(out.Output, trailingNotice)
 		}
+		errTitle := out.Title
+		if errTitle == "" || strings.EqualFold(errTitle, call.Name) {
+			if initialTitle != "" {
+				errTitle = initialTitle
+			}
+		}
 		emit(EngineEvent{
 			Kind:      EngineToolError,
 			Step:      step,
 			PartID:    partID,
 			CallID:    call.ID,
 			ToolName:  call.Name,
-			Title:     out.Title,
+			Title:     errTitle,
 			Input:     inputMap,
 			ErrorText: errText,
 			Metadata:  mergedMeta,
@@ -393,13 +403,19 @@ func (e *Engine) runSingleTool(
 	if modelNotice != "" {
 		mergedMeta = cloneToolMetaWithNotice(mergedMeta, modelNotice)
 	}
+	doneTitle := out.Title
+	if doneTitle == "" || strings.EqualFold(doneTitle, call.Name) {
+		if initialTitle != "" {
+			doneTitle = initialTitle
+		}
+	}
 	emit(EngineEvent{
 		Kind:     EngineToolCompleted,
 		Step:     step,
 		PartID:   partID,
 		CallID:   call.ID,
 		ToolName: call.Name,
-		Title:    out.Title,
+		Title:    doneTitle,
 		Input:    inputMap,
 		Text:     out.Output,
 		Metadata: mergedMeta,
@@ -409,4 +425,26 @@ func (e *Engine) runSingleTool(
 		out.Output = appendToolOutputNotice(out.Output, modelNotice)
 	}
 	return out
+}
+
+func initialToolEventTitle(toolName string, input map[string]any) string {
+	if len(input) == 0 {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "mcp_call_tool", "mcp_list_tools":
+		srv, _ := input["server"].(string)
+		tn, _ := input["tool"].(string)
+		srv = strings.TrimSpace(srv)
+		tn = strings.TrimSpace(tn)
+		if srv != "" && tn != "" {
+			return srv + ":" + tn
+		}
+		if tn != "" {
+			return tn
+		}
+		return srv
+	default:
+		return ""
+	}
 }
