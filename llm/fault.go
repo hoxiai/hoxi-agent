@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -56,7 +57,9 @@ var (
 		"上下文过长",
 		"上下文超",
 	}
+	cyberPolicyCode    = regexp.MustCompile(`\bcyber_policy\b`)
 	policyFaultMarkers = []string{
+		"this content was flagged for possible cybersecurity risk",
 		"content policy",
 		"content_policy_violation",
 		"content filter",
@@ -202,6 +205,10 @@ func hasAnyMarker(lower string, markers []string) bool {
 	return false
 }
 
+func isPolicyFault(lower string) bool {
+	return cyberPolicyCode.MatchString(lower) || hasAnyMarker(lower, policyFaultMarkers)
+}
+
 func isNetworkFault(lowerMsg string, statusCode int) bool {
 	return statusCode == 408 ||
 		hasAnyMarker(lowerMsg, networkFaultMarkers) ||
@@ -220,7 +227,7 @@ func IsStreamDisconnectMessage(msg string) bool {
 	}
 	if IsQuotaExhausted(lower) ||
 		hasAnyMarker(lower, contextFaultMarkers) ||
-		hasAnyMarker(lower, policyFaultMarkers) ||
+		isPolicyFault(lower) ||
 		hasAnyMarker(lower, modelFaultMarkers) ||
 		hasAnyMarker(lower, authFaultMarkers) ||
 		hasAnyMarker(lower, badReqFaultMarkers) {
@@ -252,7 +259,7 @@ func ClassifyFault(name, message string, statusCode int, now time.Time) FaultDet
 	if lowerName == "contextoverflowerror" || lowerName == "messageoutputlengtherror" || hasAnyMarker(lowerMsg, contextFaultMarkers) {
 		return FaultDetails{Kind: FaultKindContext}
 	}
-	if hasAnyMarker(lowerMsg, policyFaultMarkers) {
+	if isPolicyFault(lowerMsg) {
 		return FaultDetails{Kind: FaultKindPolicy}
 	}
 	if lowerName == "providermodelnotfounderror" || hasAnyMarker(lowerMsg, modelFaultMarkers) {

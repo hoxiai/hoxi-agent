@@ -464,8 +464,11 @@ func parseOpenAIChatSSE(ctx context.Context, body io.Reader, emit func(StreamEve
 		}
 		if errObj, ok := chunk["error"].(map[string]any); ok {
 			msg, _ := errObj["message"].(string)
+			code, _ := errObj["code"].(string)
 			if msg == "" {
 				msg = data
+			} else if strings.EqualFold(code, "cyber_policy") {
+				msg = code + ": " + msg
 			}
 			return openAIStreamEventError("openai stream error: " + msg)
 		}

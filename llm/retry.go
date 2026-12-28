@@ -232,15 +232,6 @@ var permanentTurnErrorMarkers = []string{
 	"reduce the length",
 	"上下文过长",
 	"上下文超",
-	"content policy",
-	"content_policy_violation",
-	"content filter",
-	"content_filter",
-	"content management",
-	"safety system",
-	"safety policy",
-	"内容安全",
-	"敏感内容",
 	"invalid api key",
 	"invalid_api_key",
 	"incorrect api key",
@@ -363,7 +354,7 @@ func IsPermanentTurnError(msg string) bool {
 		return true
 	}
 	lower := strings.ToLower(trimmed)
-	if IsQuotaExhausted(lower) {
+	if isPolicyFault(lower) || IsQuotaExhausted(lower) {
 		return true
 	}
 	if ParseRetryDelay(trimmed, time.Now(), 0) >= QuotaResetPromoteAfter {

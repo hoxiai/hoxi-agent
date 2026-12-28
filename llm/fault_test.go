@@ -5,6 +5,24 @@ import (
 	"time"
 )
 
+func TestCyberPolicyIsPermanent(t *testing.T) {
+	if !IsTransientTurnError("HTTP 502: cyber_policy_service unavailable") {
+		t.Fatal("a service name must not be treated as a rejection code")
+	}
+	for _, msg := range []string{
+		"HTTP 502: ChatGPT Codex 返回错误 (cyber_policy): blocked",
+		"HTTP 502: This content was flagged for possible cybersecurity risk.",
+		`openai responses stream error: {"code":"CYBER_POLICY","message":"server error"}`,
+	} {
+		if fault := ClassifyError(&StreamHTTPError{Message: msg, StatusCode: 502}, time.Now()); fault.Kind != FaultKindPolicy || fault.IsRetryable {
+			t.Errorf("%q: unexpected classification %+v", msg, fault)
+		}
+		if !IsPermanentTurnError(msg) || IsTransientTurnError(msg) {
+			t.Errorf("%q must not be retried", msg)
+		}
+	}
+}
+
 func TestClassifyFault(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 10, 30, 13, 24, 0, 0, time.FixedZone("CST", 8*3600))

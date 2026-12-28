@@ -24,6 +24,19 @@ func (r noFurtherReads) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
+func TestCyberPolicyStreamStopsRetries(t *testing.T) {
+	const sse = "data: " + `{"type":"error","error":{"code":"cyber_policy","message":"502 Bad Gateway"}}` + "\n\n"
+	for _, parse := range []func(context.Context, io.Reader, func(StreamEvent)) error{parseOpenAIChatSSE, parseOpenAIResponsesSSE} {
+		err := parse(context.Background(), strings.NewReader(sse), func(StreamEvent) {})
+		if llm.ClassifyError(err, time.Now()).Kind != llm.FaultKindPolicy {
+			t.Fatalf("lost stream policy code: %v", err)
+		}
+		if retry, _, _ := classifyRetryableStepFailure(err, time.Now()); retry {
+			t.Fatalf("policy rejection scheduled for retry: %v", err)
+		}
+	}
+}
+
 func TestOpenAITerminalWithoutTransportEOF(t *testing.T) {
 	for _, tc := range []struct {
 		name, frames, finish string
