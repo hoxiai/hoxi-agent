@@ -170,9 +170,21 @@ func TestComputerAndBrowserSchemaAlignmentAndAnthropicMultiToolMediaOrder(t *tes
 	if secProp, _ := compProps["seconds"].(map[string]any); secProp == nil || secProp["maximum"] != 60 {
 		t.Fatalf("hoxi_computer.seconds schema invalid: %#v", secProp)
 	}
-	for _, prop := range []string{"clear", "coordinateSpace", "modifiers", "target", "refine", "annotate", "ocr", "region", "menuPath", "steps"} {
+	for _, prop := range []string{"clear", "paste", "imagePath", "coordinateSpace", "modifiers", "target", "refine", "annotate", "ocr", "region", "menuPath", "steps"} {
 		if _, ok := compProps[prop]; !ok {
 			t.Fatalf("hoxi_computer missing %s parameter", prop)
+		}
+	}
+	if condProps, _ := compProps["condition"].(map[string]any)["properties"].(map[string]any); condProps != nil {
+		kindEnum, _ := condProps["kind"].(map[string]any)["enum"].([]string)
+		hasBadgeChanged := false
+		for _, k := range kindEnum {
+			if k == "badge_changed" {
+				hasBadgeChanged = true
+			}
+		}
+		if !hasBadgeChanged {
+			t.Fatalf("hoxi_computer.condition.kind missing badge_changed: %v", kindEnum)
 		}
 	}
 

@@ -141,8 +141,8 @@ func (t *hoxiComputerTool) Description() string {
 		"Prefer targeting visible controls via elementID on click, move, scroll, or type; changed controls require a new observation. When an unlabeled icon or canvas target has no elementID/OCR text and a BYOK grounding model is configured, use action='locate' with target='<visual description>' (or pass target directly on click/move/scroll/type; optional refine=true for 2x zoom refinement). When using manual coordinates on a screenshot, pass coordinateSpace='image' (pixel coords on the returned screenshot, including zoomed crops) or coordinateSpace='normalized' (0..1000) so Hoxi maps accurately; default is 'window' (original window bounds). " +
 		"Use action='menu' (macOS native AXMenuBar; Windows menus appear directly in window elements) without menuPath to list app menu bar items, or with menuPath=['File','Save'] to trigger a menu command semantically in the background. Use action='batch' with steps (1..8 sequential actions) for deterministic multi-step forms/workflows; batch fails fast if the UI changes and returns a fresh observation. Use modifiers=['Meta'|'Control'|'Alt'|'Shift'] on click for modified clicks. " +
 		"Input requires desktop approval unless continuous input is enabled. Receipts include dispatchTier, changed, and structured diff. observationStatus='observed' includes a fresh observationID; 'unavailable' requires a new read, not a repeat of the action. Use screenshot=true for a post-input JPEG. " +
-		"Use wait (1..60s, default 5) without input with condition kinds element_present/element_absent (match='exact'|'contains'), text_present/text_absent, window_changed, or ui_stable. " +
-		"For type, clear=true replaces existing text; key (e.g. Enter or Tab) follows the text as part of the same action. Protected apps and password fields are blocked."
+		"Use wait (1..60s, default 5) without input with condition kinds element_present/element_absent (match='exact'|'contains'), text_present/text_absent, window_changed, ui_stable, or badge_changed (macOS zero-screenshot Dock unread badge wait; windowID optional). " +
+		"For type, clear=true replaces existing text; paste=true uses atomic clipboard paste (saving/restoring the user's clipboard) for reliable long or CJK text in Qt/Electron IMEs; imagePath pastes a workspace image file (mutually exclusive with text); key (e.g. Enter or Tab) follows the text/image as part of the same action. Protected apps and password fields are blocked."
 }
 func (t *hoxiComputerTool) IsReadOnly() bool { return false }
 func (t *hoxiComputerTool) Parameters() map[string]any {
@@ -181,15 +181,17 @@ func (t *hoxiComputerTool) Parameters() map[string]any {
 			"modifiers":       modifiersProp,
 			"target":          map[string]any{"type": "string", "maxLength": 256, "description": "Visual description of a UI target for BYOK visual grounding (on action='locate', or on click/move/scroll/type when no elementID/coordinates are supplied)"},
 			"refine":          map[string]any{"type": "boolean", "description": "Enable or disable 2-stage zoomed Retina/high-DPI refinement for BYOK visual grounding (locate/target)"},
-			"text":            map[string]any{"type": "string", "maxLength": 8192, "description": "Unicode text to type (newlines insert Shift+Enter safely without submitting)"},
+			"text":            map[string]any{"type": "string", "maxLength": 8192, "description": "Unicode text to type (newlines insert Shift+Enter safely without submitting; mutually exclusive with imagePath)"},
 			"key":             map[string]any{"type": "string", "maxLength": 128, "description": "DOM key chord (e.g. Enter, Tab, Escape, Meta+c); also supported on action='type'"},
 			"clear":           map[string]any{"type": "boolean", "description": "Select all and clear existing field text before typing (action='type' only)"},
+			"paste":           map[string]any{"type": "boolean", "description": "Use atomic clipboard paste (save/paste/restore user clipboard) on macOS foreground for reliable long or CJK text (action='type' only)"},
+			"imagePath":       map[string]any{"type": "string", "maxLength": 1024, "description": "Workspace-relative or attachment image file path (PNG/JPEG/WebP/GIF/BMP/TIFF, max 20MB) to paste atomically into the focused input on macOS foreground (action='type' only; mutually exclusive with text)"},
 			"seconds":         map[string]any{"type": "number", "minimum": 1, "maximum": 60, "description": "Bounded wait duration in seconds (1..60, default 5; action='wait' only)"},
 			"condition": map[string]any{
 				"type": "object", "required": []string{"kind"}, "additionalProperties": false,
-				"description": "Optional UI postcondition, only for wait. With window_changed, windowID is the previous window.",
+				"description": "Optional UI postcondition, only for wait. With window_changed, windowID is the previous window; badge_changed watches the granted app's macOS Dock unread badge without screenshots or windowID.",
 				"properties": map[string]any{
-					"kind":  map[string]any{"type": "string", "enum": []string{"element_present", "element_absent", "text_present", "text_absent", "window_changed", "ui_stable"}},
+					"kind":  map[string]any{"type": "string", "enum": []string{"element_present", "element_absent", "text_present", "text_absent", "window_changed", "ui_stable", "badge_changed"}},
 					"name":  map[string]any{"type": "string", "maxLength": 256, "description": "Target element name or text, required for element_*/text_* conditions"},
 					"role":  map[string]any{"type": "string", "maxLength": 80, "description": "Optional exact accessibility role, for element/text conditions only"},
 					"match": map[string]any{"type": "string", "enum": []string{"exact", "contains"}, "description": "Name matching mode for element_present/element_absent (default 'exact')"},
@@ -242,6 +244,8 @@ func (t *hoxiComputerTool) Parameters() map[string]any {
 						"text":            map[string]any{"type": "string", "maxLength": 8192},
 						"key":             map[string]any{"type": "string", "maxLength": 128},
 						"clear":           map[string]any{"type": "boolean"},
+						"paste":           map[string]any{"type": "boolean"},
+						"imagePath":       map[string]any{"type": "string", "maxLength": 1024},
 					},
 				},
 			},
