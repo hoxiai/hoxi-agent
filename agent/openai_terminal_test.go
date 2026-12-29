@@ -25,15 +25,26 @@ func (r noFurtherReads) Read([]byte) (int, error) {
 }
 
 func TestCyberPolicyStreamStopsRetries(t *testing.T) {
-	const sse = "data: " + `{"type":"error","error":{"code":"cyber_policy","message":"502 Bad Gateway"}}` + "\n\n"
-	for _, parse := range []func(context.Context, io.Reader, func(StreamEvent)) error{parseOpenAIChatSSE, parseOpenAIResponsesSSE} {
-		err := parse(context.Background(), strings.NewReader(sse), func(StreamEvent) {})
-		if llm.ClassifyError(err, time.Now()).Kind != llm.FaultKindPolicy {
-			t.Fatalf("lost stream policy code: %v", err)
+	for _, frame := range []string{
+		`{"type":"error","error":{"code":"cyber_policy","message":"502 Bad Gateway"}}`,
+		`{"type":"error","error":{"code":"content_policy_violation","message":"502 Bad Gateway"}}`,
+		`{"type":"error","error":{"type":"content_filter","message":"502 Bad Gateway"}}`,
+	} {
+		sse := "data: " + frame + "\n\n"
+		for _, parse := range []func(context.Context, io.Reader, func(StreamEvent)) error{parseOpenAIChatSSE, parseOpenAIResponsesSSE} {
+			err := parse(context.Background(), strings.NewReader(sse), func(StreamEvent) {})
+			if llm.ClassifyError(err, time.Now()).Kind != llm.FaultKindPolicy {
+				t.Fatalf("lost stream policy code for %s: %v", frame, err)
+			}
+			if retry, _, _ := classifyRetryableStepFailure(err, time.Now()); retry {
+				t.Fatalf("policy rejection scheduled for retry for %s: %v", frame, err)
+			}
 		}
-		if retry, _, _ := classifyRetryableStepFailure(err, time.Now()); retry {
-			t.Fatalf("policy rejection scheduled for retry: %v", err)
-		}
+	}
+	serverSSE := "data: " + `{"type":"error","error":{"code":"server_error","type":"server_error","message":"502 Bad Gateway"}}` + "\n\n"
+	err := parseOpenAIChatSSE(context.Background(), strings.NewReader(serverSSE), func(StreamEvent) {})
+	if fault := llm.ClassifyError(err, time.Now()); fault.Kind != llm.FaultKindServer {
+		t.Fatalf("non-policy stream error misclassified as %+v: %v", fault, err)
 	}
 }
 
